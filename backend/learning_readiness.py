@@ -101,6 +101,9 @@ def registration():
                    for name in ('learning_engine.py', 'learning_readiness.py')},
         'evidence': 'synthetic only', 'decision_rules': 'frozen gates plus full-spread veto v1',
         'outcome': 'counts and zero-surplus expense thresholds only',
+        'demo_history_limit': 'The invented spans omit daily-bar history, and an actual v1 packet in this period '
+                              'would be excluded because its lookback of 51 to 90 completed daily bars overlaps '
+                              'the reserved studies.',
     }
     return contract, windows
 
@@ -124,15 +127,15 @@ def screen_decision(row, screen):
     if screen.calendar_known is None or not timedelta() <= at - utc(screen.calendar_known) <= 6 * HOUR:
         reasons.append('calendar')
     if screen.venue != 'Alpaca US PAPER' or not (
-        at - timedelta(seconds=15) <= utc(screen.quote_at) <= utc(screen.received) <= at
+        utc(screen.quote_at) <= utc(screen.received) <= at
     ):
         return 'veto' if reasons else 'unknown', False, reasons + ['unusable_quote']
     try:
         bid, ask = amount(screen.bid), amount(screen.ask)
     except ValueError:
         return 'veto' if reasons else 'unknown', False, reasons + ['unusable_quote']
-    if bid == 0 or ask < bid:
-        return 'veto' if reasons else 'unknown', False, reasons + ['unusable_quote']
+    if at - screen.quote_at > timedelta(seconds=15) or bid == 0 or ask < bid:
+        return 'veto', False, reasons + ['baseline_quote']
     # Compare the full spread with the midpoint without rounding a ratio.
     numerator = 20000 * (ask - bid)
     if numerator > 35 * (ask + bid):
@@ -189,8 +192,9 @@ def evaluate(rows, *, schedule, costs=Costs()):
                     costs_usd=asdict(costs))
     counts = Counter(dict.fromkeys(('observed', 'manual', 'late', 'occupied', 'empty', 'retry',
                                    'excluded', 'veto', 'unknown', 'eligible', 'changed', 'nonfill',
-                                   'closed', 'unresolved'), 0))
+                                   'closed', 'unresolved', 'duplicates'), 0))
     reasons, fingerprints, originals, linked, retries = Counter(), [], {}, {}, []
+    non_originals = set()
     future = 0
     with localcontext(Context(prec=60)):
         for row in rows:
@@ -205,11 +209,12 @@ def evaluate(rows, *, schedule, costs=Costs()):
                 raise ValueError('Missing identity')
             if row.kind not in ('original', 'retry', 'manual', 'late', 'occupied', 'empty'):
                 raise ValueError('Invalid cycle')
+            epoch = utc(row.epoch) if row.epoch is not None else None
             if row.kind == 'manual':
-                if row.epoch is not None:
+                if epoch is not None:
                     raise ValueError('Manual cycle cannot cover an epoch')
-            elif row.epoch is None or not START <= utc(row.epoch) <= row.decision or (
-                    schedule is not None and row.epoch not in epochs):
+            elif row.kind != 'retry' and (epoch is None or not START <= epoch <= row.decision
+                    or (schedule is not None and epoch not in epochs)):
                 raise ValueError('Unsupported schedule link')
             counts['observed'] += 1
             if row.span is None or not (utc(row.span[0]) <= row.decision <= utc(row.span[1]) <= row.available
@@ -217,15 +222,20 @@ def evaluate(rows, *, schedule, costs=Costs()):
                 counts['excluded'] += 1
                 fingerprints.append(serialized(row, None))
                 continue
-            if row.kind != 'manual':
+            if row.kind not in ('manual', 'retry'):
                 cycle = (row.kind, row.packet, row.decision)
-                if linked.setdefault(row.epoch, cycle) != cycle:
+                if linked.setdefault(epoch, cycle) != cycle:
                     raise ValueError('Conflicting scheduled cycle')
             if row.kind != 'original':
+                fingerprints.append(serialized(row, None))
+                attempt = (row.kind, row.packet, epoch, row.decision)
+                if attempt in non_originals:
+                    counts['duplicates'] += 1
+                    continue
+                non_originals.add(attempt)
                 counts[row.kind] += 1
                 if row.kind == 'retry':
                     retries.append(row)
-                fingerprints.append(serialized(row, None))
                 continue
             screen = row.load() if row.load is not None else None
             if type(screen) is not Screen:
@@ -240,7 +250,8 @@ def evaluate(rows, *, schedule, costs=Costs()):
             originals[row.packet] = key, row.decision
             classify(row, screen, counts, reasons)
         for retry in retries:
-            if retry.packet not in originals or originals[retry.packet][1] > retry.decision:
+            cycle = linked.get(retry.epoch)
+            if cycle is None or cycle[:2] != ('original', retry.packet) or retry.decision < cycle[2]:
                 counts['unlinked_retries'] += 1
         missing = len(epochs - linked.keys()) if schedule is not None else None
         covered = missing == 0 and not any(counts[k] for k in ('excluded', 'unknown', 'unlinked_retries', 'late'))
@@ -282,7 +293,8 @@ def evaluate(rows, *, schedule, costs=Costs()):
 
 def demo():
     """Invented schedule and pre-adjudicated gates. No recorded market outcomes."""
-    first, second, third, fourth = schedule = tuple(START + i * HOUR for i in range(1, 5))
+    first, second, third = schedule = tuple(START + i * HOUR for i in range(1, 4))
+    retry_at = third + timedelta(minutes=1)
 
     def example(packet, at, ask, calendar=True):
         end = at + HOUR
@@ -292,7 +304,7 @@ def demo():
 
     return evaluate([example('missing-calendar', first, '100.09', False),
                      example('tie', second, '100.10'), example('wide', third, '100.11'),
-                     Observation('wide', fourth, fourth, fourth, (third, fourth), kind='retry')],
+                     Observation('wide', third, retry_at, retry_at, (third, retry_at), kind='retry')],
                     schedule=schedule, costs=Costs('1.00', '0.10'))
 
 

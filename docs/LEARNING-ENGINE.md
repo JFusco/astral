@@ -90,10 +90,15 @@ runs separately.
 
 ### Read the example
 
-The invented 30-day schedule has four observations. An unknown calendar
-blocks the first entry. A quote at exactly 20 basis points passes. A wider
-quote changes the third decision. The fourth observation retries that packet,
-so it adds no new decision. Only one of two eligible entries changes.
+The invented 30-day example has three scheduled cycles and four observations.
+An unknown calendar blocks the first entry. A quote at exactly 20 basis
+points passes. A wider quote changes the third decision. The fourth
+observation retries that packet within its original epoch. Only one of two
+eligible entries changes.
+
+The invented spans omit daily-bar history, and an actual v1 packet in this
+period would be excluded because its lookback of 51 to 90 completed daily
+bars overlaps the reserved studies.
 
 The example assumes $1 of common operating expense and $0.10 of extra
 expense over the same 30 days. Two completed baseline round trips would
@@ -123,10 +128,15 @@ time to a net outcome.
   and multiply by 10,000. The baseline rejects a spread above 35 basis
   points. The example skips otherwise eligible entries above 20 basis
   points. The threshold is illustrative. A retry never replaces the original.
-- Each automated epoch represents one cycle. Mark a later attempt as a
-  retry of its immutable packet. Identical original deliveries count once.
-  Conflicting originals or conflicting links to a scheduled cycle invalidate
-  the fixture. Distinct decisions can still be statistically dependent.
+- Each automated epoch represents one cycle. The fixture supplies cycle
+  dispositions. Polling cadence sets no cycle deadline. Link a retry to its
+  original packet and epoch. The original supplies the cycle's coverage.
+  Kind, packet ID, epoch and decision time identify a non-original attempt.
+  A later delivery of the same attempt counts as a duplicate. Each admitted
+  delivery contributes to the observation count and selected input hash.
+  Retries with different decision times count separately. Conflicting originals
+  or conflicting links to a scheduled cycle invalidate the fixture. Distinct
+  decisions can still be statistically dependent.
 - Only trusted in-memory examples may call `evaluate`. Each observation
   supplies its availability time and a conservative inclusive interval
   covering every dependency, lookback, revision, decision, completion

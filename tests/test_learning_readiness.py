@@ -33,7 +33,8 @@ def test_demo_accounts_for_veto_threshold_retry_and_period_overhead():
     out = result['report']
     counts = out['counts']
     assert out['contract']['evidence'] == 'synthetic only'
-    assert out['scheduled'] == counts['observed'] == 4 and out['missing'] == 0
+    assert out['scheduled'] == 3 and counts['observed'] == 4 and out['missing'] == 0
+    assert counts['duplicates'] == 0
     assert counts['distinct_packets'] == 3 and counts['retry'] == 1
     assert counts['veto'] == 1 and out['reasons'] == {'calendar': 1}
     assert counts['eligible'] == 2 and counts['changed'] == counts['kept'] == 1
@@ -60,17 +61,20 @@ def test_full_spread_uses_the_original_midpoint_and_strict_threshold(bid, ask, c
     ({'calendar_known': ONE + timedelta(microseconds=1)}, 'calendar'),
     ({'calendar_known': ONE - 7 * r.HOUR}, 'calendar'),
     ({'ask': '101'}, 'baseline_spread'),
+    pytest.param({'quote_at': ONE - timedelta(seconds=16)}, 'baseline_quote', id='stale-quote'),
+    pytest.param({'ask': '99.89'}, 'baseline_quote', id='crossed-quote'),
+    pytest.param({'bid': '0'}, 'baseline_quote', id='zero-bid'),
 ])
 def test_the_challenger_cannot_unlock_a_veto(changes, reason):
     row = original(**changes, resolution='unknown', resolved_at=None)
     out = report(replace(row, span=(ONE - 8 * r.HOUR, TWO)))
     assert out['counts']['veto'] == 1 and out['reasons'][reason] == 1
-    assert out['counts']['eligible'] == out['counts']['changed'] == 0
+    assert out['counts']['eligible'] == out['counts']['changed'] == out['counts']['unknown'] == 0
+    assert out['coverage_supported'] is True
 
 
 @pytest.mark.parametrize('changes', [
     {'received': ONE + timedelta(microseconds=1)}, {'received': ONE - timedelta(seconds=1)},
-    {'quote_at': ONE - timedelta(seconds=16)}, {'ask': '99.89'}, {'bid': '0'},
     {'venue': 'other'}, {'bid': 'NaN'}, {'gates': 'unknown'}, {'ask': None},
 ])
 def test_unusable_entry_is_unknown_and_blocks_cost_inference(changes):
@@ -82,17 +86,56 @@ def test_unusable_entry_is_unknown_and_blocks_cost_inference(changes):
 
 def test_retry_and_duplicates_cannot_rewrite_the_screen_or_add_a_trade():
     first = original()
-    retry = r.Observation('a', TWO, TWO, TWO, (ONE, TWO), forbidden, 'retry')
-    later = original('b', THREE, ask='100.02')
-    out = report(retry, first, first, later, schedule=SCHEDULE)
-    assert out == report(later, first, retry, first, schedule=SCHEDULE[::-1])
+    retry_at = ONE + timedelta(minutes=1)
+    retry = r.Observation('a', ONE, retry_at, retry_at, (ONE, retry_at), forbidden, 'retry')
+    later = original('b', TWO, ask='100.02')
+    out = report(retry, first, first, later, schedule=(ONE, TWO))
+    assert out == report(later, first, retry, first, schedule=(TWO, ONE))
+    assert out['missing'] == 0 and out['coverage_supported'] is True
     assert out['counts']['duplicates'] == out['counts']['retry'] == 1
     assert out['counts']['changed'] == 1 and out['counts']['closed'] == 2
     assert out['counts']['kept'] == 1
+    next_at = retry_at + timedelta(minutes=1)
+    next_retry = replace(retry, decision=next_at, available=next_at, span=(ONE, next_at))
+    assert report(first, retry, next_retry)['counts']['retry'] == 2
     with pytest.raises(ValueError, match='Conflicting original'):
         report(first, original(ask='100'))
     with pytest.raises(ValueError, match='Conflicting scheduled'):
         report(first, original('b'))
+
+
+@pytest.mark.parametrize('epoch,at,schedule,missing', [
+    pytest.param(TWO, TWO, (ONE, TWO), 1, id='different-epoch'),
+    pytest.param(ONE, ONE - timedelta(seconds=1), (ONE,), 0, id='before-original-decision'),
+    pytest.param(None, ONE, (ONE,), 0, id='absent-epoch'),
+])
+def test_retry_without_matching_original_cycle_cannot_support_coverage(epoch, at, schedule, missing):
+    retry = r.Observation('a', epoch, at, at, (at, at), forbidden, 'retry')
+    out = report(original(), retry, schedule=schedule)
+    assert out['counts']['unlinked_retries'] == 1 and out['missing'] == missing
+    assert out['coverage_supported'] is False
+    assert out['required_usd_per_closed_baseline_trip'] is out['required_extra_usd_per_change'] is None
+
+
+@pytest.mark.parametrize('kind,epoch', [
+    pytest.param('occupied', ONE, id='occupied'),
+    pytest.param('manual', None, id='manual'),
+    pytest.param('retry', ONE, id='retry'),
+])
+def test_duplicate_cycle_deliveries_count_once(kind, epoch):
+    at = ONE + timedelta(minutes=1) if kind == 'retry' else ONE
+    row = r.Observation('a', epoch, at, at, (ONE, at), forbidden, kind)
+    originals = (original(),) if kind == 'retry' else ()
+    delayed = replace(row, available=row.available + timedelta(seconds=60))
+    out = report(*originals, row, delayed)
+    assert out['counts'][kind] == out['counts']['duplicates'] == 1
+    assert out['counts']['observed'] == len(originals) + 2
+    assert out == report(*originals, delayed, row)
+    assert out['selected_sha256'] != report(*originals, row)['selected_sha256']
+
+    exact = report(*originals, row, row)
+    assert exact['counts'] == out['counts']
+    assert exact['selected_sha256'] != out['selected_sha256']
 
 
 @pytest.mark.parametrize('start', [
@@ -118,7 +161,7 @@ def test_adding_a_later_revision_cannot_change_the_historical_result():
 def test_missing_cycles_unlinked_retries_and_unknown_schedule_are_distinct():
     retry = r.Observation('other', TWO, TWO, TWO, (TWO, TWO), forbidden, 'retry')
     out = report(original(), retry, schedule=SCHEDULE)
-    assert out['counts']['unlinked_retries'] == 1 and out['missing'] == 1
+    assert out['counts']['unlinked_retries'] == 1 and out['missing'] == 2
     out = report(original(), schedule=None)
     assert out['missing'] is out['scheduled'] is None and 'schedule unknown' in out['gaps']
     assert out['counts']['observed'] == 1 and out['required_extra_usd_per_change'] is None
@@ -133,6 +176,19 @@ def test_manual_decision_does_not_cover_missing_cycle_and_idle_costs_remain():
     assert all(out['counts'][kind] == 1 for kind in ('occupied', 'empty', 'late', 'manual'))
     assert out['contract']['costs_usd']['common'] == '1.00'
     assert out['required_usd_per_closed_baseline_trip'] is None
+
+
+@pytest.mark.parametrize('kind,epoch,missing,late', [
+    pytest.param('manual', None, 1, 0, id='missing-cycle'),
+    pytest.param('late', TWO, 0, 1, id='late-cycle'),
+])
+def test_incomplete_coverage_withholds_both_requirements_despite_positive_denominators(kind, epoch, missing, late):
+    row = r.Observation(kind, epoch, TWO, TWO, (TWO, TWO), forbidden, kind)
+    out = report(original(), row, schedule=(ONE, TWO))
+    assert out['missing'] == missing and out['counts']['late'] == late
+    assert out['counts']['closed'] == out['counts']['changed'] == 1
+    assert out['coverage_supported'] is False
+    assert out['required_usd_per_closed_baseline_trip'] is out['required_extra_usd_per_change'] is None
 
 
 def test_nonfill_zero_cost_and_missing_cost_have_different_meanings():
