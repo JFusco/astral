@@ -73,3 +73,77 @@ paper, hypothetical and price-only diagnostics separate. Chronological splitting
 purge/embargo rules, challenger evaluation, drift checks and human promotion/
 rollback remain separate milestones. No automatic promotion or risk changes are
 part of this engine.
+
+## How many decisions would a stricter rule change?
+
+Run the [offline readiness example](https://github.com/JFusco/astral/issues/56) from the project root.
+
+```sh
+.venv/bin/python -m backend.learning_readiness --demo
+```
+
+The command prints one synthetic report. It accepts no account, database or
+market file. It makes no requests and saves nothing. To retain a run, capture
+stdout in a new private file outside the checkout and operational evidence.
+Preserve the contract, report and hashes together. The existing audit above
+runs separately.
+
+### Read the example
+
+The invented 30-day schedule has four observations. An unknown calendar
+blocks the first entry. A quote at exactly 20 basis points passes. A wider
+quote changes the third decision. The fourth observation retries that packet,
+so it adds no new decision. Only one of two eligible entries changes.
+
+The example assumes $1 of common operating expense and $0.10 of extra
+expense over the same 30 days. Two completed baseline round trips would
+each need to retain $0.50 after execution costs to cover the common bill.
+The one changed decision would need to add $0.10 relative to the baseline.
+A skipped winner can cost money. The report has no evidence of what either
+decision earned.
+
+The separate $25 illustration applies 25 basis points per side plus 10
+basis points of round-trip slippage to equal notionals. That uses $0.15
+before spread, rounding and overhead. A 1% favorable move leaves $0.10
+under those assumptions. Never apply those hypothetical charges a second
+time to a net outcome.
+
+### Interpret the counts
+
+- The example covers November 15 through December 14, 2026 in UTC. Schedule
+  times come from the fixture. A manual observation cannot cover a missing
+  time. An absent schedule means unknown coverage.
+- The fixed study compares the no-model BTC daily swing v1 entry gates
+  with one extra veto. Each invented packet supplies a prechecked decision
+  for the other gates and a time for verified calendar coverage. Missing
+  coverage stays a veto. The report cannot clear an existing veto or
+  modify an order, exit, risk limit or protective action.
+- Use the original quote from the same venue, received by the decision
+  and at most 15 seconds old. Divide the ask minus bid by the midpoint
+  and multiply by 10,000. The baseline rejects a spread above 35 basis
+  points. The example skips otherwise eligible entries above 20 basis
+  points. The threshold is illustrative. A retry never replaces the original.
+- Each automated epoch represents one cycle. Mark a later attempt as a
+  retry of its immutable packet. Identical original deliveries count once.
+  Conflicting originals or conflicting links to a scheduled cycle invalidate
+  the fixture. Distinct decisions can still be statistically dependent.
+- Only trusted in-memory examples may call `evaluate`. Each observation
+  supplies its availability time and a conservative inclusive interval
+  covering every dependency, lookback, revision, decision, completion
+  and settlement. Missing lineage or overlap with either reserved study
+  excludes the payload before loading. The report checks all three
+  manifest pins and the baseline sources. Changed historical runners remain
+  unavailable for replay. The example never runs them.
+- Observations available after the cutoff count separately. They cannot
+  alter the selected input hash. An incomplete period withholds ratios.
+  An unknown cost or zero denominator leaves its ratio empty. Check
+  `gaps` for the reason. Idle costs remain visible. The two nonnegative
+  USD expenses are disjoint totals supplied for the whole period.
+  Required amounts round up to six decimal places.
+
+This first step reports operating hurdles only. Unknown realized profit
+stays unknown. No personal income goal, invoice, trial size, training label,
+promotion decision or permission to trade follows from this example.
+Real inputs require a separately reviewed source, revision, timing and
+cost-coverage contract. A later paired simulation must track both accounts
+independently to measure the effect of changing an entry.
