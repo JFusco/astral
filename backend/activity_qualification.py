@@ -6,7 +6,7 @@ The command is deliberately separate from the frozen original BTC validator.
 import argparse
 import asyncio
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from decimal import (Decimal, localcontext, Inexact, FloatOperation, InvalidOperation,
                      DivisionByZero, Overflow, Underflow, DecimalException)
@@ -22,6 +22,7 @@ import sqlite3
 import stat
 import sys
 import time
+from uuid import uuid4
 
 import httpx
 
@@ -59,6 +60,10 @@ class QualificationError(Exception):
     def __init__(self, reason, status='REJECTED', detail=None):
         self.reason, self.status, self.detail = reason, status, detail
         super().__init__(reason)
+
+
+class CleanupFailures(BaseExceptionGroup):
+    """Cleanup errors follow any established qualification failure."""
 
 
 def require(condition, reason, status='REJECTED', detail=None):
@@ -130,50 +135,364 @@ def clean_path(value, *, existing=True):
     return p
 
 
-def identity(p):
-    s = p.lstat()
+def inode(s):
+    return s.st_dev, s.st_ino
+
+
+def file_identity(s):
     require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_mode & 0o077 == 0,
             'private_regular_single_link_required')
     require(s.st_uid == os.getuid(), 'input_owner')
-    return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+    return (*inode(s), s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+
+def identity(p, *, dir_fd=None):
+    return file_identity(os.stat(p, dir_fd=dir_fd, follow_symlinks=False))
+
+
+def close_resource(close, *args):
+    try:
+        close(*args)
+    except BaseException as exc:
+        raise CleanupFailures('Closing a qualification descriptor', [exc]) from None
+
+
+@contextmanager
+def close_on_exit(close, *args):
+    try:
+        yield
+    except BaseException as original:
+        try:
+            close_resource(close, *args)
+        except CleanupFailures as cleanup:
+            raise BaseExceptionGroup('Operation and descriptor cleanup', [original, cleanup]) from None
+        raise
+    else:
+        close_resource(close, *args)
+
+
+@contextmanager
+def open_directory(path):
+    """Walk every component without following links, including parent races."""
+    parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    with close_on_exit(lambda: os.close(parent)):
+        for name in path.parts[1:]:
+            previous = parent
+            parent = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=previous)
+            close_resource(os.close, previous)
+        yield parent
 
 
 def open_input(p):
-    """Walk every component without following links, including parent races."""
-    parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    fd = None
     try:
-        for name in p.parts[1:-1]:
-            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-            os.close(parent)
-            parent = child
-        require(os.fstat(parent).st_mode & 0o077 == 0, 'private_input_parent')
-        return os.open(p.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
-    finally:
-        os.close(parent)
+        with open_directory(p.parent) as parent:
+            require(os.fstat(parent).st_mode & 0o077 == 0, 'private_input_parent')
+            fd = os.open(p.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+    except BaseException:
+        if fd is not None:
+            with close_on_exit(os.close, fd):
+                raise
+        raise
+    return fd
 
 
-def read_bytes(p, limit, *, expected_size=None, expected_identity=None, changed_reason='input_changed'):
-    before = identity(p)
+def read_bytes(p, limit, *, expected_size=None, expected_identity=None, changed_reason='input_changed', dir_fd=None):
+    before = identity(p, dir_fd=dir_fd)
     if expected_size is not None:
         require(before[2] == expected_size, changed_reason, 'FAIL')
     if expected_identity is not None:
         require(before == expected_identity, changed_reason, 'FAIL')
-    fd = open_input(p)
-    with os.fdopen(fd, 'rb') as f:
-        s = os.fstat(f.fileno())
-        require((s.st_dev, s.st_ino) == before[:2], 'input_replaced', 'FAIL')
-        raw = f.read(limit + 1)
-    require(identity(p) == before, changed_reason, 'FAIL')
+    # A substituted FIFO must not block an output read before fstat rejects it.
+    fd = (open_input(p) if dir_fd is None else
+          os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd))
+    with close_on_exit(os.close, fd):
+        s = os.fstat(fd)
+        if dir_fd is None:
+            require(inode(s) == before[:2], 'input_replaced', 'FAIL')
+        else:
+            require(file_identity(s) == before, changed_reason, 'FAIL', p)
+        f = os.fdopen(fd, 'rb', closefd=False)
+        with close_on_exit(f.close):
+            raw = f.read(limit + 1)
+    require(identity(p, dir_fd=dir_fd) == before, changed_reason, 'FAIL')
     require(len(raw) <= limit, 'input_budget', 'INCOMPLETE')
     return raw, before
 
 
-def exclusive(p, raw):
-    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'wb') as f:
-        f.write(raw)
-        f.flush()
-        os.fsync(f.fileno())
+def write_synced(f, raw):
+    f.write(raw)
+    f.flush()
+    os.fsync(f.fileno())
+
+
+class OutputDirectory:
+    def __init__(self, path, database):
+        self.path, self.database = path, database
+        self.fd = self.database_fd = self.closed_database = None
+        self.created, self.binding = False, None
+        self.sidecars, self.transport_outputs = {}, {}
+
+    def create(self):
+        with open_directory(self.path.parent) as parent:
+            require(os.fstat(parent).st_mode & 0o077 == 0, 'private_output_parent')
+            os.mkdir(self.path.name, mode=0o700, dir_fd=parent)
+            self.created = True
+            created = os.stat(self.path.name, dir_fd=parent, follow_symlinks=False)
+            self.fd = os.open(self.path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            require(inode(created) == inode(os.fstat(self.fd)), 'output_replaced', 'FAIL')
+            self.binding = inode(created)
+        self.check()
+
+    def check(self):
+        try:
+            with open_directory(self.path.parent) as parent:
+                current = os.stat(self.path.name, dir_fd=parent, follow_symlinks=False)
+        except OSError as exc:
+            raise QualificationError('output_replaced', 'FAIL') from exc
+        self.check_binding(current)
+
+    def check_binding(self, current):
+        require(stat.S_ISDIR(current.st_mode) and inode(current) == self.binding
+                and current.st_uid == os.getuid() and current.st_mode & 0o077 == 0, 'output_replaced', 'FAIL')
+
+    def close_database(self):
+        fd, self.database_fd = self.database_fd, None
+        if fd is not None:
+            close_resource(os.close, fd)
+
+    def close_directory(self):
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            close_resource(os.close, fd)
+
+    def new_file(self, name):
+        return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self.fd)
+
+    def create_database(self):
+        self.check()
+        # Keep the inode live even if its name is removed during the run.
+        self.database_fd = self.new_file(self.database)
+        self.closed_database = file_identity(os.fstat(self.database_fd))
+
+    def entry_identity(self, name, reason):
+        path = name if self.fd is not None else self.path / name
+        try:
+            return identity(path, dir_fd=self.fd)
+        except (OSError, QualificationError) as exc:
+            raise QualificationError(reason, 'FAIL', name) from exc
+
+    def check_database(self, *, closed=False):
+        self.check()
+        current = self.entry_identity(self.database, 'database_changed')
+        require(current[:2] == inode(os.fstat(self.database_fd))
+                and (not closed or current == self.closed_database), 'database_changed', 'FAIL', self.database)
+        return current
+
+    def open_store(self):
+        from .store import Store
+        self.check_database(closed=True)
+        require(not self.sidecar_identities(), 'unexpected_output', 'FAIL')
+        self.closed_database = None
+        return Store(self.path / self.database, 'alpaca')
+
+    def sidecar_identities(self):
+        identities = {}
+        for suffix in ('-wal', '-shm'):
+            name = self.database + suffix
+            try:
+                identities[name] = identity(name, dir_fd=self.fd)[:2]
+            except FileNotFoundError:
+                pass
+        return identities
+
+    def bind_open_store(self):
+        self.check_database()
+        self.sidecars = self.sidecar_identities()
+
+    def close_store(self, store):
+        failures = []
+        try:
+            self.check_database()
+            require(self.sidecar_identities() == self.sidecars, 'database_sidecar_changed', 'FAIL')
+            # Let SQLite fold the WAL into the retained database and remove its sidecars.
+            mode = store.db.execute('PRAGMA journal_mode=DELETE').fetchone()[0]
+            require(mode == 'delete', 'database_journal_not_closed', 'FAIL')
+            # SQLite can leave its now-unused shared memory file behind.
+            self.check_database()
+            shm = self.database + '-shm'
+            remaining = self.sidecar_identities()
+            if shm in remaining:
+                require(remaining[shm] == self.sidecars.get(shm), 'database_sidecar_changed', 'FAIL', shm)
+                os.unlink(shm, dir_fd=self.fd)
+        except BaseException as exc:
+            failures.append(exc)
+        try:
+            store.close()
+            if not failures:
+                self.closed_database = self.check_database()
+        except BaseException as exc:
+            failures.append(exc)
+        if failures:
+            raise CleanupFailures('Closing the qualification database', failures)
+
+    def inventory(self, failure):
+        self.check()
+        names = set(os.listdir(self.fd))
+        expected = set(self.transport_outputs)
+        if self.database_fd is not None:
+            expected.add(self.database)
+        for name in sorted(names - expected):
+            failure(QualificationError('unexpected_output', 'FAIL', name))
+        outputs, identities = {}, {}
+        for name in sorted(expected):
+            try:
+                require(name in names, 'missing_output', 'FAIL', name)
+                database = name == self.database
+                pinned = self.check_database(closed=self.closed_database is not None) if database else None
+                raw, ident = read_bytes(name, DATA_BYTES, expected_identity=pinned,
+                                        changed_reason='output_changed', dir_fd=self.fd)
+                metadata = {'sha256': sha(raw), 'bytes': len(raw)}
+                require(bool(raw) if database else metadata == self.transport_outputs[name],
+                        'output_changed', 'FAIL', name)
+                outputs[name], identities[name] = metadata, ident
+            except BaseException as exc:
+                failure(exc)
+        return outputs, identities, names
+
+    def check_retained(self, name, receipt_id, identities, names):
+        require(set(os.listdir(self.fd if self.fd is not None else self.path)) == names | {name},
+                'output_inventory_changed', 'FAIL')
+        for artifact, ident in identities.items():
+            require(self.entry_identity(artifact, 'output_changed') == ident, 'output_changed', 'FAIL', artifact)
+        require(self.entry_identity(name, 'receipt_changed') == receipt_id, 'receipt_changed', 'FAIL')
+
+    def check_retained_path(self, name, receipt_id, identities, names):
+        def check_path():
+            try:
+                current = self.path.lstat()
+                resolved = self.path.resolve(strict=True)
+            except OSError as exc:
+                raise QualificationError('output_replaced', 'FAIL') from exc
+            require(resolved == self.path, 'output_replaced', 'FAIL')
+            self.check_binding(current)
+
+        # No directory-walk descriptor remains to close after these observations.
+        check_path()
+        self.check_retained(name, receipt_id, identities, names)
+        check_path()
+
+    @contextmanager
+    def rollback_directory(self):
+        if self.fd is not None:
+            yield self.fd
+        else:
+            with open_directory(self.path) as fd:
+                self.check_binding(os.fstat(fd))
+                yield fd
+
+    @staticmethod
+    def remove_receipt(directory, name, owned):
+        try:
+            current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if inode(current) != owned:
+            return
+
+        # Move the candidate away from the public name before deciding whether to unlink it.
+        staging = '.receipt-' + uuid4().hex
+        os.mkdir(staging, mode=0o700, dir_fd=directory)
+        stage = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+        with close_on_exit(os.close, stage):
+            try:
+                os.rename(name, name, src_dir_fd=directory, dst_dir_fd=stage)
+            except FileNotFoundError:
+                pass
+            else:
+                moved = os.stat(name, dir_fd=stage, follow_symlinks=False)
+
+                def restore():
+                    os.link(name, name, src_dir_fd=stage, dst_dir_fd=directory, follow_symlinks=False)
+
+                foreign = inode(moved) != owned
+                if foreign:
+                    restore()
+                try:
+                    os.unlink(name, dir_fd=stage)
+                except BaseException as original:
+                    if not foreign:
+                        try:
+                            restore()
+                        except BaseException as exc:
+                            raise BaseExceptionGroup('Removing and restoring the receipt', [original, exc]) from None
+                    raise
+        os.rmdir(staging, dir_fd=directory)
+
+    def revoke_receipt(self, name, fd, *, directory=None):
+        failures = []
+        try:
+            os.ftruncate(fd, 0)
+            os.fsync(fd)
+        except BaseException as exc:
+            failures.append(exc)
+        try:
+            binding = self.rollback_directory() if directory is None else nullcontext(directory)
+            with binding as bound:
+                self.remove_receipt(bound, name, inode(os.fstat(fd)))
+        except BaseException as exc:
+            failures.append(exc)
+        if failures:
+            raise BaseExceptionGroup('Revoking the qualification receipt', [
+                QualificationError('receipt_cleanup_failed', 'ERROR', type(exc).__name__) for exc in failures])
+
+    def revoke_after_close(self, name, receipt_id):
+        # A failed close cannot be retried. Reacquire only the exact recorded file.
+        with self.rollback_directory() as directory:
+            require(identity(name, dir_fd=directory) == receipt_id, 'receipt_changed', 'FAIL')
+            fd = os.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with close_on_exit(os.close, fd):
+                require(file_identity(os.fstat(fd)) == receipt_id, 'receipt_changed', 'FAIL')
+                self.revoke_receipt(name, fd, directory=directory)
+
+    def publish(self, raw, identities, names):
+        name = 'receipt.json'
+        self.check()
+        fd = self.new_file(name)
+        try:
+            owned = inode(os.fstat(fd))
+            receipt = os.fdopen(fd, 'wb', closefd=False)
+            with close_on_exit(receipt.close):
+                write_synced(receipt, raw)
+                receipt_id = self.entry_identity(name, 'receipt_changed')
+                require(receipt_id[:2] == owned, 'receipt_changed', 'FAIL')
+                retained, _ = read_bytes(name, len(raw), expected_identity=receipt_id,
+                                         changed_reason='receipt_changed', dir_fd=self.fd)
+                require(retained == raw, 'receipt_changed', 'FAIL')
+            self.check_retained(name, receipt_id, identities, names)
+            self.check()
+            self.close_directory()
+            self.check()
+            self.check_retained_path(name, receipt_id, identities, names)
+        except BaseException as original:
+            with close_on_exit(os.close, fd):
+                try:
+                    self.revoke_receipt(name, fd)
+                except BaseExceptionGroup as cleanup:
+                    raise BaseExceptionGroup('Publishing and revoking the receipt', [original, cleanup]) from None
+                raise
+        try:
+            close_resource(os.close, fd)
+            self.check_retained_path(name, receipt_id, identities, names)
+        except BaseException as original:
+            try:
+                self.revoke_after_close(name, receipt_id)
+            except BaseExceptionGroup as cleanup:
+                raise BaseExceptionGroup('Publishing and revoking the receipt', [original, cleanup]) from None
+            except BaseException as exc:
+                raise BaseExceptionGroup('Publishing and revoking the receipt', [original,
+                    QualificationError('receipt_cleanup_failed', 'ERROR', type(exc).__name__)]) from exc
+            raise
 
 
 class Package:
@@ -703,7 +1022,6 @@ def custody_checks(p, inventory):
 
 
 def replay(p, checks):
-    from .store import Store
     from .activity_validation import import_capture
     from .activity_feed import accounting_read
     from .inventory import attribute
@@ -712,10 +1030,12 @@ def replay(p, checks):
     for name in ('provenance', 'history', 'membership', 'mapping', 'movements', 'fills'):
         checks[name] = 'PASS'
     results = []
+    p.retained.create_database()
     for round_number in range(2):
-        store = Store(p.database, 'alpaca')
         failures = []
+        store = p.retained.open_store()
         try:
+            p.retained.bind_open_store()
             if round_number == 0:
                 import_ledger(store, p.ledger)
             imported_identity(store, p.ledger)
@@ -734,7 +1054,7 @@ def replay(p, checks):
             failures.append(exc)
         finally:
             try:
-                store.close()
+                p.retained.close_store(store)
             except BaseException as exc:
                 failures.append(exc)
             if failures:
@@ -747,30 +1067,38 @@ def replay(p, checks):
 
 
 class RecordingStream(httpx.AsyncByteStream):
-    def __init__(self, owner, stream, record, path):
-        self.owner, self.stream, self.record, self.path = owner, stream, record, path
+    def __init__(self, owner, stream, record):
+        self.owner, self.stream, self.record = owner, stream, record
 
     async def __aiter__(self):
         h = hashlib.sha256()
+        output, name = self.owner.package.retained, self.record['body']
+        created = False
         try:
-            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            output.check()
+            fd = output.new_file(name)
+            created = True
             with os.fdopen(fd, 'wb') as out:
                 async for chunk in self.stream:
+                    output.check()
                     remaining = min(self.owner.per_response - self.record['bytes'], self.owner.total_limit - self.owner.total)
                     retained = chunk[:max(0, remaining)]
-                    out.write(retained); out.flush(); os.fsync(out.fileno())
+                    write_synced(out, retained)
                     h.update(retained)
                     self.record['bytes'] += len(retained); self.owner.total += len(retained)
                     if len(retained) != len(chunk):
                         raise QualificationError('response_byte_limit', 'INCOMPLETE')
                     yield chunk
-                self.record['complete'] = True
+            output.check()
+            self.record['complete'] = True
         except BaseException:
             self.owner.failed = True
             raise
         finally:
             self.record['sha256'] = h.hexdigest()
             self.record['ended_at'] = datetime.now(timezone.utc).isoformat()
+            if created:
+                output.transport_outputs[name] = {key: self.record[key] for key in ('bytes', 'sha256')}
 
     async def aclose(self):
         await self.stream.aclose()
@@ -803,15 +1131,30 @@ class RecordingTransport(httpx.AsyncBaseTransport):
                   'started_at': datetime.now(timezone.utc).isoformat(), 'ended_at': None,
                   'status': None, 'content_type': None, 'content_encoding': None,
                   'bytes': 0, 'sha256': None, 'complete': False, 'body': f'response-{i + 1:02d}.raw'}
-        # Persist dispatch before any request. Failure prevents dispatch.
-        exclusive(self.package.output / f'dispatch-{i + 1:02d}.json', canonical(record).encode())
-        self.records.append(record)
+        output = self.package.retained
         try:
+            output.check_database()
+            # Bind the original dispatch bytes before response fields are added.
+            name, raw = f'dispatch-{i + 1:02d}.json', canonical(record).encode()
+            with os.fdopen(output.new_file(name), 'wb') as dispatch:
+                output.transport_outputs[name] = {'bytes': len(raw), 'sha256': sha(raw)}
+                write_synced(dispatch, raw)
+            self.records.append(record)
+            output.check_database()
             response = await self.inner.handle_async_request(request)
+            try:
+                output.check_database()
+            except BaseException as exc:
+                try:
+                    await response.aclose()
+                except BaseException as close_exc:
+                    raise BaseExceptionGroup('Response binding and cleanup failures', [exc,
+                        CleanupFailures('Closing the response', [close_exc])]) from None
+                raise
             record.update(status=response.status_code, content_type=response.headers.get('content-type'),
                           content_encoding=response.headers.get('content-encoding'))
             return httpx.Response(response.status_code, headers=response.headers,
-                                  stream=RecordingStream(self, response.stream, record, self.package.output / record['body']),
+                                  stream=RecordingStream(self, response.stream, record),
                                   extensions=response.extensions)
         except BaseException:
             self.failed = True
@@ -828,6 +1171,14 @@ def validate_prior(p):
     require(receipt.get('schema') == 'g3-v2-replay' and type(receipt.get('version')) is int and receipt.get('version') == 1 and receipt.get('status') == 'PASS'
             and receipt.get('checks') == {k: 'PASS' for k in CHECKS} and receipt.get('cleanup') == 'closed'
             and receipt.get('primary_failure') is None and receipt.get('secondary_failures') == [], 'accepted_replay_not_pass')
+    outputs = receipt['outputs']
+    require(type(outputs) is dict and len(outputs) == 1, 'accepted_replay_outputs')
+    name, entry = next(iter(outputs.items()))
+    require(bool(name) and Path(name).name == name and name not in ('.', '..', 'receipt.json') and '\x00' not in name
+            and type(entry) is dict and set(entry) == {'bytes', 'sha256'}
+            and type(entry['bytes']) is int and 0 < entry['bytes'] <= DATA_BYTES
+            and isinstance(entry['sha256'], str) and re.fullmatch('[0-9a-f]{64}', entry['sha256']),
+            'accepted_replay_outputs')
     for field, value in (('account', p.request['account']), ('source', p.request['source']), ('environment', p.request['environment']),
                          ('expectations_sha256', sha(p.raw[p.roles['expectations']])), ('mapping_sha256', sha(p.raw[p.roles['mapping']])),
                          ('mapping_digest', digest(p.mapping)), ('cutoff', p.cutoff)):
@@ -839,21 +1190,24 @@ def validate_prior(p):
 async def compare(p, offline, prior, checks, records, *, settings_loader=None, transport=None):
     from .broker import AlpacaPaper
     from .config import Settings
-    from .store import Store
     from .activity_feed import collect_batch, publish_projection
     require(prior['result'] == offline, 'fresh_offline_mismatch', 'FAIL')
     checks['accepted_replay'] = checks['fresh_offline'] = 'PASS'
     p.preserve()
+    database = p.retained.check_database(closed=True)
+    require(0 < database[2] <= DATA_BYTES, 'invalid_database_size', 'FAIL')
+    require(set(os.listdir(p.retained.fd)) == {p.retained.database}, 'unexpected_output', 'FAIL')
     # No credential mechanism or broker exists before the full repeated replay.
     settings = (settings_loader or Settings.from_env)()
     require(settings.mode == 'alpaca' and settings.configured and all(getattr(settings, k) is False for k in CONTROLS), 'effective_controls')
     checks['controls'] = 'PASS'
-    store = Store(p.database, 'alpaca')
-    recorder = RecordingTransport(p, transport)
-    records.append(recorder.records)
-    broker = None
+    recorder = broker = None
     failures = []
+    store = p.retained.open_store()
     try:
+        p.retained.bind_open_store()
+        recorder = RecordingTransport(p, transport)
+        records.append(recorder.records)
         broker = AlpacaPaper(settings, store, transport=recorder)
         initial = await broker.snapshot()
         check_balances(p, initial)
@@ -915,12 +1269,12 @@ async def compare(p, offline, prior, checks, records, *, settings_loader=None, t
         try:
             if broker is not None:
                 await broker.close()
-            else:
+            elif recorder is not None:
                 await recorder.aclose()
         except BaseException as exc:
-            failures.append(exc)
+            failures.append(CleanupFailures('Closing comparison transport', [exc]))
         try:
-            store.close()
+            p.retained.close_store(store)
         except BaseException as exc:
             failures.append(exc)
         if failures:
@@ -949,14 +1303,17 @@ def run(argv, *, settings_loader=None, transport=None):
     outcome = {'schema': 'g3-v2-outcome', 'version': 1, 'operation': None, 'attempt': None, 'status': 'PASS',
                'exit_code': 0, 'request_sha256': None, 'receipt': None, 'receipt_sha256': None,
                'primary_failure': None, 'secondary_failures': [], 'missing_evidence': [], 'cleanup': 'not-started'}
-    p, result, created = None, None, False
+    p = result = output = None
     checks, records = {}, []
     started, ended = None, None
 
-    def failure(exc):
+    def failure(exc, *, preserve_primary=False):
         if isinstance(exc, BaseExceptionGroup):
+            if isinstance(exc, CleanupFailures):
+                outcome['cleanup'] = 'unknown'
+                preserve_primary = True
             for cause in exc.exceptions:
-                failure(cause)
+                failure(cause, preserve_primary=preserve_primary)
             return
         if isinstance(exc, QualificationError):
             item = {'reason': exc.reason, 'status': exc.status, 'detail': exc.detail}
@@ -964,11 +1321,11 @@ def run(argv, *, settings_loader=None, transport=None):
             item = {'reason': 'unsupported_arithmetic', 'status': 'INCOMPLETE', 'detail': type(exc).__name__}
         elif isinstance(exc, (KeyboardInterrupt, asyncio.CancelledError, TimeoutError)):
             item = {'reason': 'interrupted_or_exhausted', 'status': 'INCOMPLETE', 'detail': None}
-        elif isinstance(exc, (ValueError, TypeError, KeyError)) and not created:
+        elif isinstance(exc, (ValueError, TypeError, KeyError)) and (output is None or not output.created):
             item = {'reason': 'invalid_document', 'status': 'REJECTED', 'detail': type(exc).__name__}
         else:
             item = {'reason': 'unexpected_failure', 'status': 'ERROR', 'detail': type(exc).__name__}
-        if outcome['primary_failure'] is None or PRIORITY[item['status']] > PRIORITY[outcome['status']]:
+        if outcome['primary_failure'] is None or (not preserve_primary and PRIORITY[item['status']] > PRIORITY[outcome['status']]):
             if outcome['primary_failure'] is not None:
                 outcome['secondary_failures'].append(outcome['primary_failure'])
             outcome['primary_failure'], outcome['status'] = item, item['status']
@@ -976,6 +1333,11 @@ def run(argv, *, settings_loader=None, transport=None):
             outcome['secondary_failures'].append(item)
         if item['status'] == 'INCOMPLETE':
             outcome['missing_evidence'].append(item['reason'])
+        if item['reason'] == 'receipt_cleanup_failed':
+            outcome['cleanup'] = 'unknown'
+
+    def finalization_failure(exc):
+        failure(exc, preserve_primary=True)
 
     try:
         started = clocks()
@@ -985,7 +1347,9 @@ def run(argv, *, settings_loader=None, transport=None):
             outcome.update(attempt=p.request['attempt'], request_sha256=p.request_sha)
             checks = {name: 'NOT_RUN' for name in (COMPARE_CHECKS if args.operation == 'compare' else CHECKS)}
             prior = validate_prior(p) if args.operation == 'compare' else None
-            p.output.mkdir(mode=0o700); created = True; outcome['cleanup'] = 'unknown'
+            p.retained = output = OutputDirectory(p.output, p.database.name)
+            output.create()
+            outcome['cleanup'] = 'unknown'
             # Ensure SQLite sidecars and any exclusively created artifacts remain private.
             previous_umask = os.umask(0o077)
             try:
@@ -997,6 +1361,8 @@ def run(argv, *, settings_loader=None, transport=None):
             finally:
                 os.umask(previous_umask)
     except BaseException as exc:
+        if output is not None and output.created and outcome['cleanup'] == 'not-started':
+            outcome['cleanup'] = 'unknown'
         failure(exc)
     finally:
         if p is not None:
@@ -1009,16 +1375,26 @@ def run(argv, *, settings_loader=None, transport=None):
             if p is not None and started is not None:
                 require(ended['monotonic'] - started['monotonic'] <= p.request['limits']['whole_seconds'], 'whole_call_exhausted', 'INCOMPLETE')
         except BaseException as exc:
-            failure(exc)
+            finalization_failure(exc)
         if outcome['status'] == 'PASS' and (not checks or any(v != 'PASS' for v in checks.values())):
             failure(QualificationError('mandatory_checks_missing', 'INCOMPLETE'))
-        if created:
+        inventory = None
+        if output is not None:
+            if output.binding is not None:
+                try:
+                    inventory = output.inventory(finalization_failure)
+                except BaseException as exc:
+                    finalization_failure(exc)
             try:
-                outputs = {}
-                for f in sorted(p.output.iterdir()):
-                    require(f.is_file() and not f.is_symlink(), 'unexpected_output', 'FAIL')
-                    raw, _ = read_bytes(f, DATA_BYTES)
-                    outputs[f.name] = {'sha256': sha(raw), 'bytes': len(raw)}
+                output.close_database()
+            except BaseException as exc:
+                finalization_failure(exc)
+        if inventory is not None:
+            try:
+                outputs, identities, names = inventory
+                if outcome['status'] == 'PASS':
+                    require(output.closed_database is not None and p.database.name in outputs,
+                            'missing_completed_database', 'FAIL')
                 receipt = {'schema': 'g3-v2-'+outcome['operation'], 'version': 1, 'status': outcome['status'],
                            'attempt': outcome['attempt'], 'account': p.request['account'],
                            'claim_scope': 'Prospective G3 qualification only; original case unresolved; no runtime or order authority.',
@@ -1032,10 +1408,15 @@ def run(argv, *, settings_loader=None, transport=None):
                            'primary_failure': outcome['primary_failure'], 'secondary_failures': outcome['secondary_failures'],
                            'missing_evidence': outcome['missing_evidence'], 'cleanup': outcome['cleanup']}
                 raw = canonical(receipt).encode()
-                exclusive(p.output/'receipt.json', raw)
+                output.publish(raw, identities, names)
                 outcome.update(receipt=str(p.output/'receipt.json'), receipt_sha256=sha(raw))
             except BaseException as exc:
-                failure(exc)
+                finalization_failure(exc)
+        if output is not None:
+            try:
+                output.close_directory()
+            except BaseException as exc:
+                finalization_failure(exc)
     outcome['exit_code'] = EXIT[outcome['status']]
     return outcome
 

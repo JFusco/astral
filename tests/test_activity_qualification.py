@@ -95,7 +95,7 @@ class Case:
         self.serial = 0
         self.mutate_expected = lambda e: None
 
-    def prepare(self, operation='replay', receipt=None):
+    def prepare(self, operation='replay', receipt=None, *, database_name='database.sqlite', copy_receipt=True):
         self.serial += 1
         support = write(self.inputs/'interpretation.json', {'synthetic': True, 'basis': 'Independent exact fixture equations; no operational claim.'})
         self.ledger['producer_refs'] = [support]
@@ -147,13 +147,13 @@ class Case:
         self.mutate_expected(exp)
         paths['expectations'] = write(self.inputs/'expectations.json', exp)
         if receipt:
-            # Accepted receipts are copied to an input location, preserving bytes.
-            paths['replay_receipt'] = write(self.inputs/'accepted-replay.json', Path(receipt).read_bytes())
+            paths['replay_receipt'] = (write(self.inputs/'accepted-replay.json', Path(receipt).read_bytes())
+                                       if copy_receipt else str(receipt))
         output = self.root/f'output-{self.serial}'
         request_path = str(self.requests/f'request-{self.serial}.json')
         args = [operation, '--request-file', request_path, '--request-sha256', '0'*64,
                 '--expectations-file', paths['expectations'], '--mapping-file', paths['mapping'], '--ledger-capture', paths['ledger'],
-                '--activity-capture', paths['capture'], '--raw-stream', paths['raw'], '--database', str(output/'database.sqlite'), '--output-dir', str(output)]
+                '--activity-capture', paths['capture'], '--raw-stream', paths['raw'], '--database', str(output/database_name), '--output-dir', str(output)]
         receipt_binding = None
         if receipt:
             receipt_binding = {'path': paths['replay_receipt'], 'sha256': q.sha(Path(paths['replay_receipt']).read_bytes())}
@@ -162,7 +162,7 @@ class Case:
         request = {'schema': 'g3-v2-operation-request', 'version': 1, 'operation': operation, 'attempt': f'synthetic-{self.serial}', 'account': self.ledger['account'],
                    'invocation': {'executable': sys.executable, 'module': 'backend.activity_qualification', 'arguments': q.invocation_arguments(args)},
                    'inputs': [entry(r, p) for r, p in paths.items()], 'source': self.source, 'environment': q.environment(),
-                   'destinations': {'database': str(output/'database.sqlite'), 'output_dir': str(output)}, 'controls': {k: False for k in q.CONTROLS},
+                   'destinations': {'database': str(output/database_name), 'output_dir': str(output)}, 'controls': {k: False for k in q.CONTROLS},
                    'limits': {'input_bytes': 4*q.DATA_BYTES, 'response_bytes': q.RAW_BYTES, 'total_response_bytes': q.DATA_BYTES, 'whole_seconds': 60},
                    'start_window': {'not_before': (now-timedelta(minutes=1)).isoformat(), 'before': (now+timedelta(minutes=5)).isoformat()},
                    'supervision': {'request_sha256': 'b'*64, 'method_sha256': 'c'*64, 'stop_procedure': 'Owned synthetic test caller', 'qualified': True},
@@ -184,6 +184,59 @@ def assert_outcome(out, status, reason=None):
     assert out['exit_code'] == q.EXIT[status]
     if reason:
         assert out['primary_failure']['reason'] == reason, out
+
+
+def assert_receipt_matches(out):
+    if out['receipt'] is None:
+        assert out['receipt_sha256'] is None
+        return
+    raw = Path(out['receipt']).read_bytes()
+    assert q.sha(raw) == out['receipt_sha256']
+    body = json.loads(raw)
+    for key in ('status', 'cleanup', 'primary_failure', 'secondary_failures', 'missing_evidence'):
+        assert body[key] == out[key]
+
+
+def assert_replay_denied(case, receipt, reason=None):
+    calls, settings = [], []
+
+    def settings_loader():
+        settings.append('loaded')
+        pytest.fail('Settings loaded for a failed replay receipt')
+
+    args = case.prepare('compare', receipt, copy_receipt=False)
+    out = q.run(args, settings_loader=settings_loader, transport=httpx.MockTransport(handler_for(case, calls)))
+    assert_outcome(out, 'REJECTED', reason or ('invalid_document' if not receipt.stat().st_size else 'accepted_replay_not_pass'))
+    assert calls == settings == []
+
+
+def assert_inventory(out, expected_names):
+    path = Path(out['receipt'])
+    raw = path.read_bytes()
+    assert q.sha(raw) == out['receipt_sha256']
+    receipt = json.loads(raw)
+    expected = {}
+    for name in expected_names:
+        data = (path.parent/name).read_bytes()
+        expected[name] = {'bytes': len(data), 'sha256': q.sha(data)}
+    assert receipt['outputs'] == expected
+    return receipt
+
+
+def before_inventory(monkeypatch, fault):
+    original = q.clocks
+    count = 0
+    def clocks():
+        nonlocal count
+        count += 1
+        if count == 2:
+            fault()
+        return original()
+    monkeypatch.setattr(q, 'clocks', clocks)
+
+
+def output_path(args):
+    return Path(args[args.index('--output-dir')+1])
 
 
 def add_second_asset_buy(case):
@@ -235,8 +288,8 @@ def add_second_asset_buy(case):
     case.mutate_expected = closing
 
 
-@pytest.mark.parametrize('changed_checkpoint', [False, True])
-def test_two_buy_custody_windows_reconcile_each_checkpoint(case, monkeypatch, changed_checkpoint):
+@pytest.mark.parametrize('changed_checkpoint,unexpected_output', [(False, False), (True, False), (False, True), (True, True)])
+def test_two_buy_custody_windows_reconcile_each_checkpoint(case, monkeypatch, changed_checkpoint, unexpected_output):
     from backend import inventory
     add_second_asset_buy(case)
     original = inventory.attribute
@@ -246,12 +299,20 @@ def test_two_buy_custody_windows_reconcile_each_checkpoint(case, monkeypatch, ch
             result['custody_reconciliation']['reductions'][1]['checkpoints'][0]['after_quantity'] = '1.7'
         return result
     monkeypatch.setattr(inventory, 'attribute', attribute)
-    out = q.run(case.prepare())
-    if changed_checkpoint:
-        assert_outcome(out, 'FAIL', 'custody_checkpoint_quantity')
-    else:
-        assert_outcome(out, 'PASS')
-        receipt = json.loads(Path(out['receipt']).read_bytes())
+    args = case.prepare()
+    if unexpected_output:
+        # A dangling target ensures the unexpected entry cannot supply evidence.
+        before_inventory(monkeypatch, lambda: (output_path(args)/'extra').symlink_to(case.root/'absent'))
+    out = q.run(args)
+    receipt = assert_inventory(out, {'database.sqlite'})
+    reason = 'custody_checkpoint_quantity' if changed_checkpoint else 'unexpected_output' if unexpected_output else None
+    assert_outcome(out, 'FAIL' if reason else 'PASS', reason)
+    assert receipt['status'] == out['status']
+    assert receipt['primary_failure'] == out['primary_failure']
+    assert receipt['secondary_failures'] == out['secondary_failures']
+    if changed_checkpoint and unexpected_output:
+        assert [item['reason'] for item in receipt['secondary_failures']] == ['unexpected_output']
+    if reason is None:
         assert {r['client_id'] for r in receipt['result']['custody']['reductions']} == {'buy', 'buy-2'}
         assert receipt['checks'] == dict.fromkeys(q.CHECKS, 'PASS')
 
@@ -274,12 +335,64 @@ def test_complete_evidence_replays_and_reopens_without_second_effect(case, monke
     before = {p: p.read_bytes() for p in case.inputs.iterdir()}
     out = q.run(args)
     assert_outcome(out, 'PASS')
-    receipt = json.loads(Path(out['receipt']).read_bytes())
+    receipt = assert_inventory(out, {'database.sqlite'})
+    assert receipt['outputs']['database.sqlite']['bytes'] > 0
     assert receipt['checks'] == dict.fromkeys(q.CHECKS, 'PASS')
     assert receipt['result']['independent']['cash'] == '989'
     assert receipt['result']['custody']['reductions'][0]['additional_debit_quantity'] == '0.0'
     assert all(p.read_bytes() == b for p, b in before.items())
     assert receipt['cutoff'] == at(30)
+
+
+@pytest.mark.parametrize('replacement,equation_failure', [('absent', False), ('directory', False),
+                                                          ('alias', False), ('directory', True)])
+def test_finalization_rejects_displaced_output(case, monkeypatch, replacement, equation_failure):
+    if equation_failure:
+        case.economics['buy']['gross_value'] = '101'
+    args = case.prepare()
+    output, moved = output_path(args), case.root/'moved'
+    def displace():
+        output.rename(moved)
+        if replacement == 'directory':
+            output.mkdir(mode=0o700)
+        elif replacement == 'alias':
+            output.symlink_to(moved, target_is_directory=True)
+    before_inventory(monkeypatch, displace)
+    out = q.run(args)
+    assert_outcome(out, 'FAIL', 'execution_equation_mismatch' if equation_failure else 'output_replaced')
+    if equation_failure:
+        assert [item['reason'] for item in out['secondary_failures']] == ['output_replaced']
+    assert out['receipt'] is None and out['receipt_sha256'] is None
+    assert not (output/'receipt.json').exists() and not (moved/'receipt.json').exists()
+    assert (moved/'database.sqlite').exists() == (not equation_failure)
+    if replacement == 'directory':
+        assert list(output.iterdir()) == []
+    elif replacement == 'absent':
+        assert not output.exists()
+
+
+@pytest.mark.parametrize('fault', ['deleted', 'copied', 'symbolic-link', 'hard-link', 'unexpected-file'])
+def test_inventory_rejects_database_loss_aliases_and_extra_files(case, monkeypatch, fault):
+    args = case.prepare()
+    output = output_path(args)
+    database, saved = output/'database.sqlite', case.root/'original.sqlite'
+    def change():
+        if fault == 'unexpected-file':
+            write(output/'extra', b'unexpected')
+        else:
+            database.rename(saved)
+            if fault == 'copied':
+                write(database, saved.read_bytes())
+            elif fault == 'symbolic-link':
+                database.symlink_to(saved)
+            elif fault == 'hard-link':
+                os.link(saved, database)
+    before_inventory(monkeypatch, change)
+    out = q.run(args)
+    reasons = {'deleted': 'missing_output', 'unexpected-file': 'unexpected_output'}
+    assert_outcome(out, 'FAIL', reasons.get(fault, 'database_changed'))
+    receipt = assert_inventory(out, {'database.sqlite'} if fault == 'unexpected-file' else set())
+    assert receipt['status'] == 'FAIL'
 
 
 @pytest.mark.parametrize('supported,residual,status', [(True, True, 'FAIL'), (False, True, 'INCOMPLETE'), (False, False, 'INCOMPLETE')])
@@ -310,7 +423,7 @@ def test_equation_failure_retains_residuals_when_later_fee_denomination_is_unkno
     assert {(r['ref'], r['relation'], r['residual']) for r in out['primary_failure']['detail']} == {
         ('buy', 'gross_from_qty_price', '1'), ('buy', 'net_from_gross_and_included_fees', '1')}
     assert out['secondary_failures'] == [{'reason': 'fee_denomination_unknown', 'status': 'INCOMPLETE', 'detail': None}]
-    receipt = json.loads(Path(out['receipt']).read_bytes())
+    receipt = assert_inventory(out, set())
     assert receipt['primary_failure'] == out['primary_failure']
     assert receipt['secondary_failures'] == out['secondary_failures']
 
@@ -418,16 +531,77 @@ def handler_for(case, calls, change=None):
 
 
 def test_comparison_has_eleven_gets_after_full_offline_replay(case):
-    first = q.run(case.prepare()); assert_outcome(first, 'PASS')
+    first = q.run(case.prepare(database_name='prior.sqlite')); assert_outcome(first, 'PASS')
+    assert_inventory(first, {'prior.sqlite'})
+    (Path(first['receipt']).parent/'prior.sqlite').unlink()
     args = case.prepare('compare', first['receipt'])
     calls = []
     out = q.run(args, settings_loader=lambda: Settings(api_key='synthetic', secret_key='synthetic'),
                 transport=httpx.MockTransport(handler_for(case, calls)))
     assert_outcome(out, 'PASS')
     assert calls == [('GET', route) for route in q.ROUTES]
-    receipt = json.loads(Path(out['receipt']).read_bytes())
+    dispatch_names = [f'dispatch-{i:02d}.json' for i in range(1, 12)]
+    response_names = [f'response-{i:02d}.raw' for i in range(1, 12)]
+    receipt = assert_inventory(out, {'database.sqlite', *dispatch_names, *response_names})
     assert len(receipt['transport']) == 11
-    assert all(r['complete'] for r in receipt['transport'])
+    for dispatch, response, record in zip(dispatch_names, response_names, receipt['transport']):
+        data = json.loads((output_path(args)/dispatch).read_bytes())
+        assert data == {**record, 'ended_at': None, 'status': None, 'content_type': None,
+                        'content_encoding': None, 'bytes': 0, 'sha256': None, 'complete': False}
+        assert record['complete'] and record['body'] == response
+        assert receipt['outputs'][response] == {key: record[key] for key in ('bytes', 'sha256')}
+
+
+@pytest.mark.parametrize('name,remove', [('response-01.raw', True), ('response-01.raw', False), ('dispatch-01.json', False)])
+def test_comparison_rejects_missing_or_changed_transport_evidence(case, monkeypatch, name, remove):
+    first = q.run(case.prepare()); assert_outcome(first, 'PASS')
+    args = case.prepare('compare', first['receipt'])
+    artifact = output_path(args)/name
+    def change():
+        artifact.unlink()
+        if not remove:
+            write(artifact, b'{}')
+    before_inventory(monkeypatch, change)
+    calls = []
+    out = q.run(args, settings_loader=lambda: Settings(api_key='synthetic', secret_key='synthetic'),
+                transport=httpx.MockTransport(handler_for(case, calls)))
+    assert_outcome(out, 'FAIL', 'missing_output' if remove else 'output_changed')
+    assert calls == [('GET', route) for route in q.ROUTES]
+    receipt = json.loads(Path(out['receipt']).read_bytes())
+    assert receipt['status'] == 'FAIL' and name not in receipt['outputs']
+    assert 'database.sqlite' in receipt['outputs']
+
+
+@pytest.mark.parametrize('fault', ['removed-directory', 'substituted-directory', 'copied-database'])
+def test_output_change_after_replay_blocks_comparison_before_settings(case, monkeypatch, fault):
+    first = q.run(case.prepare()); assert_outcome(first, 'PASS')
+    args = case.prepare('compare', first['receipt'])
+    output, moved = output_path(args), case.root/'moved'
+    original = q.replay
+    def replay(package, checks):
+        result = original(package, checks)
+        if fault == 'copied-database':
+            package.database.rename(moved)
+            write(package.database, moved.read_bytes())
+        else:
+            output.rename(moved)
+            if fault == 'substituted-directory':
+                output.mkdir(mode=0o700)
+        return result
+    monkeypatch.setattr(q, 'replay', replay)
+    calls, settings = [], []
+    def settings_loader():
+        settings.append('loaded')
+        pytest.fail('Credentials after output change')
+    out = q.run(args, settings_loader=settings_loader, transport=httpx.MockTransport(handler_for(case, calls)))
+    assert_outcome(out, 'FAIL', 'database_changed' if fault == 'copied-database' else 'output_replaced')
+    assert calls == settings == []
+    if fault == 'removed-directory':
+        assert not output.exists()
+    elif fault == 'substituted-directory':
+        assert list(output.iterdir()) == []
+    else:
+        assert (output/'database.sqlite').read_bytes() == moved.read_bytes()
 
 
 @pytest.mark.parametrize('get_number', [5, 7])
@@ -511,18 +685,454 @@ def test_cli_argument_failure_emits_one_machine_readable_outcome():
     assert proc.stderr == ''
 
 
-def test_receipt_storage_failure_preserves_established_mismatch(case, monkeypatch):
-    case.economics['buy']['gross_value'] = '101'
-    original = q.exclusive
-    def fail_receipt(path, raw):
-        if path.name == 'receipt.json':
+@pytest.mark.parametrize('status,reason', [('FAIL', 'execution_equation_mismatch'),
+                                          ('INCOMPLETE', 'unsupported_rounding_semantics')])
+def test_receipt_storage_failure_preserves_established_reason(case, monkeypatch, status, reason):
+    if status == 'FAIL':
+        case.economics['buy']['gross_value'] = '101'
+    else:
+        case.economics['buy']['equation_evidence']['gross_from_qty_price']['exactness_evidenced'] = False
+    original = os.open
+    def fail_receipt(path, flags, *args, **kwargs):
+        if path == 'receipt.json' and flags & os.O_EXCL:
             raise OSError('synthetic write failure')
-        original(path, raw)
-    monkeypatch.setattr(q, 'exclusive', fail_receipt)
+        return original(path, flags, *args, **kwargs)
+    monkeypatch.setattr(os, 'open', fail_receipt)
     out = q.run(case.prepare())
-    assert_outcome(out, 'FAIL', 'execution_equation_mismatch')
-    assert out['receipt'] is None
+    assert_outcome(out, status, reason)
+    assert out['receipt'] is None and out['receipt_sha256'] is None
     assert out['secondary_failures'][0]['reason'] == 'unexpected_failure'
+    assert out['missing_evidence'] == ([reason] if status == 'INCOMPLETE' else [])
+
+
+@pytest.mark.parametrize('fault,reason', [
+    ('sync', 'unexpected_failure'), ('sync-and-unlink', 'unexpected_failure'), ('sync-and-truncate', 'unexpected_failure'),
+    ('directory', 'output_replaced'),
+    ('database-removed', 'output_inventory_changed'), ('database-copied', 'output_changed'),
+    ('extra-file', 'output_inventory_changed'), ('receipt-removed', 'receipt_changed'),
+    ('receipt-replaced', 'receipt_changed'), ('receipt-edited', 'receipt_changed'),
+    ('cleanup-race', 'unexpected_failure'), ('after-readback', 'receipt_changed'),
+    ('writer-close', 'unexpected_failure'), ('descriptor-close', 'unexpected_failure'),
+    ('receipt-replaced-and-writer-close', 'receipt_changed'),
+])
+def test_receipt_publication_failure_cleans_only_owned_receipt(case, monkeypatch, fault, reason):
+    args = case.prepare()
+    output, moved = output_path(args), case.root/'moved'
+    receipt, database = output/'receipt.json', output/'database.sqlite'
+    saved_receipt = (case.requests if fault == 'after-readback' else output)/'original-receipt'
+    sync, unlink = os.fsync, os.unlink
+    injected, writers, races, closed = [], [], [], []
+    def fsync(fd):
+        if not receipt.exists() or injected:
+            return sync(fd)
+        assert os.fstat(fd).st_ino == receipt.stat().st_ino
+        assert json.loads(receipt.read_bytes())['status'] == 'PASS'
+        injected.append(fault)
+        writers.append(fd)
+        if fault.startswith('sync') or fault == 'cleanup-race':
+            raise OSError('synthetic receipt sync failure')
+        sync(fd)
+        if fault == 'directory':
+            output.rename(moved)
+            output.mkdir(mode=0o700)
+        elif fault == 'database-removed':
+            database.unlink()
+        elif fault == 'database-copied':
+            database.rename(moved)
+            write(database, moved.read_bytes())
+        elif fault == 'extra-file':
+            write(output/'extra', b'extra')
+        elif fault == 'receipt-removed':
+            receipt.unlink()
+        elif fault in ('receipt-replaced', 'receipt-replaced-and-writer-close'):
+            receipt.unlink()
+            write(receipt, b'foreign receipt')
+        elif fault == 'receipt-edited':
+            write(receipt, b'changed receipt')
+    def fail_unlink(path, *args, **kwargs):
+        if path == 'receipt.json' and fault == 'sync-and-unlink':
+            raise PermissionError('synthetic receipt removal failure')
+        return unlink(path, *args, **kwargs)
+
+    rename = os.rename
+    def cleanup_race(src, dst, **kwargs):
+        if src == 'receipt.json':
+            assert not receipt.read_bytes()
+            assert os.path.samestat(os.fstat(writers[0]), receipt.stat())
+            receipt.rename(saved_receipt)
+            write(receipt, b'foreign receipt')
+            races.append('removal')
+        return rename(src, dst, **kwargs)
+
+    read_bytes, truncate = q.read_bytes, os.ftruncate
+    def replace_after_readback(path, *args, **kwargs):
+        result = read_bytes(path, *args, **kwargs)
+        if path == 'receipt.json':
+            receipt.rename(saved_receipt)
+            write(receipt, b'foreign receipt')
+            races.append('readback')
+        return result
+
+    def truncate_original(fd, size):
+        assert fd == writers[0] and os.path.samestat(os.fstat(fd), saved_receipt.stat())
+        races.append('owned descriptor')
+        return truncate(fd, size)
+
+    def fail_truncate(fd, size):
+        assert fd == writers[0]
+        races.append('truncate failure')
+        raise OSError('synthetic receipt truncation failure')
+
+    real_close = os.close
+    def fail_descriptor_close(fd):
+        real_close(fd)
+        if not closed and writers == [fd]:
+            closed.append(fd)
+            raise OSError('synthetic receipt descriptor close failure')
+
+    monkeypatch.setattr(os, 'fsync', fsync)
+    monkeypatch.setattr(os, 'unlink', fail_unlink)
+    if fault == 'cleanup-race':
+        monkeypatch.setattr(os, 'rename', cleanup_race)
+    if fault == 'after-readback':
+        monkeypatch.setattr(q, 'read_bytes', replace_after_readback)
+        monkeypatch.setattr(os, 'ftruncate', truncate_original)
+    if fault == 'sync-and-truncate':
+        monkeypatch.setattr(os, 'ftruncate', fail_truncate)
+    if fault == 'descriptor-close':
+        monkeypatch.setattr(os, 'close', fail_descriptor_close)
+    if fault.endswith('writer-close'):
+        fail_file_close(monkeypatch, receipt, 'wb', closed)
+    out = q.run(args)
+    assert injected == [fault]
+    assert_outcome(out, 'ERROR' if reason == 'unexpected_failure' else 'FAIL', reason)
+    assert out['receipt'] is None and out['receipt_sha256'] is None
+    if fault == 'sync-and-unlink':
+        assert [item['reason'] for item in out['secondary_failures']] == ['receipt_cleanup_failed']
+        assert out['cleanup'] == 'unknown'
+        assert receipt.exists()
+        assert receipt.read_bytes() == b''
+        assert_replay_denied(case, receipt, 'private_regular_single_link_required')
+        copy = output/'copied-invalid-receipt'
+        write(copy, receipt.read_bytes())
+        assert_replay_denied(case, copy, 'invalid_document')
+    elif fault in ('receipt-replaced', 'receipt-replaced-and-writer-close', 'after-readback', 'cleanup-race'):
+        assert receipt.read_bytes() == b'foreign receipt'
+    else:
+        assert not receipt.exists() and not (moved/'receipt.json').exists()
+    if fault == 'directory':
+        assert (moved/'database.sqlite').is_file() and list(output.iterdir()) == []
+    if fault == 'cleanup-race':
+        assert races == ['removal']
+        assert saved_receipt.read_bytes() == b''
+        assert_replay_denied(case, saved_receipt)
+    if fault == 'after-readback':
+        assert races == ['readback', 'owned descriptor']
+        assert saved_receipt.read_bytes() == b''
+    if fault == 'sync-and-truncate':
+        assert races == ['truncate failure']
+        assert [item['reason'] for item in out['secondary_failures']] == ['receipt_cleanup_failed']
+        assert out['cleanup'] == 'unknown'
+    if fault.endswith(('writer-close', 'descriptor-close')):
+        assert len(closed) == 1 and out['cleanup'] == 'unknown'
+        assert out['secondary_failures'] == ([CLOSE_ERROR] if fault.startswith('receipt-replaced') else [])
+
+
+CLOSE_ERROR = {'reason': 'unexpected_failure', 'status': 'ERROR', 'detail': 'OSError'}
+
+
+def fail_file_close(monkeypatch, path, mode, closed):
+    fdopen = os.fdopen
+
+    class FailClose:
+        def __init__(self, file):
+            self.file = file
+
+        def __getattr__(self, attr):
+            return getattr(self.file, attr)
+
+        def close(self):
+            fd = self.file.fileno()
+            self.file.close()
+            closed.append(fd)
+            raise OSError('synthetic file close failure')
+
+    def open_file(fd, file_mode, *args, **kwargs):
+        file = fdopen(fd, file_mode, *args, **kwargs)
+        if file_mode == mode and path.exists() and os.path.samestat(os.fstat(fd), path.stat()):
+            return FailClose(file)
+        return file
+
+    monkeypatch.setattr(os, 'fdopen', open_file)
+
+
+def test_inventory_reader_close_failure_is_retained_in_outcome_and_receipt(case, monkeypatch):
+    args = case.prepare()
+    closed = []
+    fail_file_close(monkeypatch, output_path(args)/'database.sqlite', 'rb', closed)
+    out = q.run(args)
+    assert_outcome(out, 'ERROR', 'unexpected_failure')
+    assert out['cleanup'] == 'unknown' and len(closed) == 1
+    assert_inventory(out, set())
+    assert_receipt_matches(out)
+
+
+def observe_bound_closes(monkeypatch, output, after_close):
+    real_open, real_close = os.open, os.close
+    opened, active, closed = set(), {}, []
+
+    def open_file(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == output.name and flags & os.O_DIRECTORY:
+            label = 'directory'
+        elif path == 'database.sqlite' and flags & os.O_EXCL:
+            label = 'database'
+        else:
+            return fd
+        if label not in opened:
+            opened.add(label)
+            active[fd] = label
+        return fd
+
+    def close(fd):
+        label = active.pop(fd, None)
+        real_close(fd)
+        if label is not None:
+            closed.append(label)
+            after_close(label)
+
+    monkeypatch.setattr(os, 'open', open_file)
+    monkeypatch.setattr(os, 'close', close)
+    return closed
+
+
+@pytest.mark.parametrize('scenario,failed_closes', [
+    ('replay', ('database',)), ('replay', ('directory',)), ('replay', ('database', 'directory')),
+    ('compare', ('database',)), ('compare', ('directory',)),
+    ('cash', ('database',)), ('cash', ('directory',)),
+    ('inventory', ('database',)), ('inventory', ('directory',)),
+    ('equation', ('directory',)),
+])
+def test_bound_close_faults_preserve_outcome_and_receipt(case, monkeypatch, scenario, failed_closes):
+    calls, settings = [], []
+    if scenario in ('compare', 'cash'):
+        first = q.run(case.prepare())
+        assert_outcome(first, 'PASS')
+        args = case.prepare('compare', first['receipt'])
+    else:
+        if scenario == 'equation':
+            case.economics['buy']['gross_value'] = '101'
+        args = case.prepare()
+    output = output_path(args)
+    receipt = output/'receipt.json'
+    if scenario == 'inventory':
+        before_inventory(monkeypatch, lambda: write(output/'extra', b'unexpected'))
+
+    def after_close(label):
+        if label in failed_closes:
+            raise OSError(f'synthetic {label} close failure')
+
+    def settings_loader():
+        settings.append('loaded')
+        return Settings(api_key='synthetic', secret_key='synthetic')
+
+    def change(request, count):
+        if scenario == 'cash' and count == 1:
+            account = case.ledger['state']['account_snapshot']['account']
+            return httpx.Response(200, json={**account, 'cash': '988'})
+
+    closed = observe_bound_closes(monkeypatch, output, after_close)
+    out = q.run(args, settings_loader=settings_loader,
+                transport=httpx.MockTransport(handler_for(case, calls, change)))
+    assert closed == (['directory'] if scenario == 'equation' else ['database', 'directory'])
+    assert (output/'database.sqlite').exists() == (scenario != 'equation')
+    routes = {'compare': q.ROUTES, 'cash': q.ROUTES[:3]}
+    assert calls == [('GET', route) for route in routes.get(scenario, [])]
+    assert settings == (['loaded'] if scenario in routes else [])
+    reasons = {'cash': 'cash_mismatch', 'inventory': 'unexpected_output', 'equation': 'execution_equation_mismatch'}
+    assert_outcome(out, 'FAIL' if scenario in reasons else 'ERROR', reasons.get(scenario, 'unexpected_failure'))
+    assert out['cleanup'] == 'unknown'
+    assert out['secondary_failures'] == [CLOSE_ERROR] * (len(failed_closes) - (scenario not in reasons))
+    assert (out['receipt'] is not None) == ('directory' not in failed_closes)
+    assert_receipt_matches(out)
+    if receipt.exists():
+        assert out['receipt'] == str(receipt)
+        if scenario not in routes:
+            assert_replay_denied(case, receipt)
+
+
+@pytest.mark.parametrize('target,replacement,close_fails,prior_failure', [
+    ('database', 'directory', False, False),
+    ('directory', 'directory', False, False),
+    ('directory', 'database', False, False),
+    ('directory', 'receipt', False, False),
+    ('directory', 'receipt', True, False),
+    ('directory', 'directory', True, False),
+    ('directory', 'directory', False, True),
+])
+def test_bound_close_rejects_replaced_destination_or_evidence(case, monkeypatch, target, replacement,
+                                                            close_fails, prior_failure):
+    if prior_failure:
+        case.economics['buy']['gross_value'] = '101'
+    args = case.prepare()
+    output = output_path(args)
+    moved = case.root/'moved'
+    moved.mkdir(mode=0o700)
+    foreign = output/('foreign' if replacement == 'directory' else
+                      'database.sqlite' if replacement == 'database' else 'receipt.json')
+    changed = []
+
+    def after_close(label):
+        if label != target:
+            return
+        if replacement == 'directory':
+            moved.rmdir()
+            output.rename(moved)
+            output.mkdir(mode=0o700)
+        else:
+            foreign.rename(moved/foreign.name)
+        write(foreign, b'foreign bytes')
+        changed.append(replacement)
+        if close_fails:
+            raise OSError('synthetic close failure after replacement')
+
+    closed = observe_bound_closes(monkeypatch, output, after_close)
+    out = q.run(args)
+    assert changed == [replacement]
+    assert closed == (['directory'] if prior_failure else ['database', 'directory'])
+    reasons = {'directory': 'output_replaced', 'database': 'output_changed', 'receipt': 'receipt_changed'}
+    reason = 'execution_equation_mismatch' if prior_failure else (
+        'unexpected_failure' if close_fails else reasons[replacement])
+    assert_outcome(out, 'ERROR' if close_fails else 'FAIL', reason)
+    if prior_failure:
+        assert out['secondary_failures'][0]['reason'] == 'output_replaced'
+    if close_fails:
+        assert out['cleanup'] == 'unknown'
+    assert out['receipt'] is None and out['receipt_sha256'] is None
+    assert foreign.read_bytes() == b'foreign bytes'
+    if replacement == 'directory':
+        assert list(output.iterdir()) == [foreign]
+    else:
+        assert (moved/foreign.name).is_file()
+    owned_receipt = (output if replacement == 'database' else moved)/'receipt.json'
+    if owned_receipt.exists():
+        assert owned_receipt.read_bytes() == b''
+        assert_replay_denied(case, owned_receipt)
+
+
+@pytest.mark.parametrize('failure', ['intermediate', 'parent'])
+def test_last_publication_walk_releases_each_descriptor_on_close_failure(case, monkeypatch, failure):
+    args = case.prepare()
+    output = output_path(args)
+    target = (case.root.parent if failure == 'intermediate' else case.root).stat()
+    closed = observe_bound_closes(monkeypatch, output, lambda label: None)
+    real_open, real_close = os.open, os.close
+    active, faulted, duplicates = set(), [], []
+    walking = False
+
+    def open_file(path, flags, *args, **kwargs):
+        nonlocal walking
+        fd = real_open(path, flags, *args, **kwargs)
+        if closed and closed[-1] == 'directory' and path == '/' and not faulted:
+            walking = True
+        if walking:
+            active.add(fd)
+        return fd
+
+    def close(fd):
+        nonlocal walking
+        selected = fd in active and os.path.samestat(os.fstat(fd), target)
+        active.discard(fd)
+        try:
+            real_close(fd)
+        except OSError:
+            duplicates.append(fd)
+            raise
+        if selected:
+            faulted.append(fd)
+            walking = False
+            raise OSError('synthetic directory walk close failure')
+
+    monkeypatch.setattr(os, 'open', open_file)
+    monkeypatch.setattr(os, 'close', close)
+    out = q.run(args)
+    assert len(faulted) == 1 and not active and not duplicates
+    assert_outcome(out, 'ERROR', 'unexpected_failure')
+    assert out['cleanup'] == 'unknown'
+    assert out['receipt'] is None and out['receipt_sha256'] is None
+    assert not (output/'receipt.json').exists()
+
+
+def test_create_parent_close_failure_reports_started_cleanup(case, monkeypatch):
+    args = case.prepare()
+    output = output_path(args)
+    closed = observe_bound_closes(monkeypatch, output, lambda label: None)
+    parent = case.root.stat()
+    real_close = os.close
+    faulted = []
+
+    def close(fd):
+        selected = output.is_dir() and not faulted and os.path.samestat(os.fstat(fd), parent)
+        real_close(fd)
+        if selected:
+            faulted.append(fd)
+            raise OSError('synthetic creation parent close failure')
+
+    monkeypatch.setattr(os, 'close', close)
+    out = q.run(args)
+    assert len(faulted) == 1 and closed == ['directory'] and output.is_dir()
+    assert_outcome(out, 'ERROR', 'unexpected_failure')
+    assert out['cleanup'] == 'unknown'
+    assert_receipt_matches(out)
+
+
+@pytest.mark.parametrize('prior_failure', [False, True])
+def test_final_input_parent_close_releases_input_and_preserves_primary(case, monkeypatch, prior_failure):
+    if prior_failure:
+        case.economics['buy']['equation_evidence']['gross_from_qty_price']['exactness_evidenced'] = False
+    args = case.prepare()
+    request = Path(args[args.index('--request-file')+1])
+    preserve, real_open, real_close = q.Package.preserve, os.open, os.close
+    passes = 0
+    opening_final_input = False
+    parent_fd = input_fd = None
+    closed = []
+
+    def preserve_inputs(package):
+        nonlocal passes, opening_final_input
+        passes += 1
+        opening_final_input = passes == (1 if prior_failure else 2)
+        return preserve(package)
+
+    def open_file(path, flags, *args, **kwargs):
+        nonlocal parent_fd, input_fd
+        fd = real_open(path, flags, *args, **kwargs)
+        if opening_final_input and path == request.name:
+            parent_fd, input_fd = kwargs['dir_fd'], fd
+        return fd
+
+    def close(fd):
+        nonlocal opening_final_input
+        if opening_final_input and fd == parent_fd:
+            assert os.path.samestat(os.fstat(input_fd), request.stat())
+            real_close(fd)
+            closed.append('parent')
+            raise OSError('synthetic input parent close failure')
+        if opening_final_input and fd == input_fd:
+            closed.append('input')
+            opening_final_input = False
+        real_close(fd)
+
+    monkeypatch.setattr(q.Package, 'preserve', preserve_inputs)
+    monkeypatch.setattr(os, 'open', open_file)
+    monkeypatch.setattr(os, 'close', close)
+    out = q.run(args)
+    assert closed == ['parent', 'input']
+    assert_outcome(out, 'INCOMPLETE' if prior_failure else 'ERROR',
+                   'unsupported_rounding_semantics' if prior_failure else 'unexpected_failure')
+    assert out['cleanup'] == 'unknown'
+    assert out['secondary_failures'] == ([CLOSE_ERROR] if prior_failure else [])
+    assert_receipt_matches(out)
 
 
 def test_replay_mismatch_survives_store_close_failure(case, monkeypatch):
@@ -580,6 +1190,37 @@ def test_comparison_mismatch_survives_transport_close_and_still_closes_store(cas
     assert receipt['cleanup'] == 'unknown' and receipt['primary_failure']['reason'] == 'cash_mismatch'
 
 
+@pytest.mark.parametrize('close_fails', [False, True])
+def test_recorder_setup_failure_still_closes_comparison_store(case, monkeypatch, close_fails):
+    from backend.store import Store
+    first = q.run(case.prepare()); assert_outcome(first, 'PASS')
+    original = Store.close
+    events, calls = [], []
+    def setup(*args):
+        events.append('recorder')
+        raise RuntimeError('synthetic recorder setup failure')
+    def close(store):
+        original(store)
+        events.append('closed')
+        if close_fails and events == ['closed', 'closed', 'recorder', 'closed']:
+            raise OSError('synthetic store close failure')
+    monkeypatch.setattr(q, 'RecordingTransport', setup)
+    monkeypatch.setattr(Store, 'close', close)
+    out = q.run(case.prepare('compare', first['receipt']),
+                settings_loader=lambda: Settings(api_key='synthetic', secret_key='synthetic'),
+                transport=httpx.MockTransport(handler_for(case, calls)))
+    assert_outcome(out, 'ERROR', 'unexpected_failure')
+    assert out['primary_failure']['detail'] == 'RuntimeError'
+    assert events == ['closed', 'closed', 'recorder', 'closed'] and calls == []
+    failures = [{'reason': 'unexpected_failure', 'status': 'ERROR', 'detail': 'OSError'}] if close_fails else []
+    assert out['secondary_failures'] == failures
+    receipt = assert_inventory(out, {'database.sqlite'})
+    assert receipt['cleanup'] == out['cleanup']
+    if close_fails:
+        assert out['cleanup'] == 'unknown'
+    assert {file.name for file in Path(out['receipt']).parent.iterdir()} == {'database.sqlite', 'receipt.json'}
+
+
 @pytest.mark.parametrize('link', ['symbolic', 'hard'])
 def test_linked_inputs_are_denied_before_store_creation(case, link):
     args = case.prepare()
@@ -621,27 +1262,60 @@ def test_inexact_multiplication_cannot_round_into_a_pass(case):
     assert_outcome(q.run(case.prepare()), 'INCOMPLETE', 'unsupported_arithmetic')
 
 
-def test_omitted_receipt_check_blocks_all_credential_and_network_work(case):
+@pytest.mark.parametrize('fault', ['omitted-check', 'empty-outputs', 'invalid-name', 'invalid-size', 'invalid-digest'])
+def test_invalid_replay_receipt_blocks_all_credential_and_network_work(case, fault):
     first = q.run(case.prepare()); assert_outcome(first, 'PASS')
     prior = Path(first['receipt']); doc = json.loads(prior.read_bytes())
-    del doc['checks']['custody']; write(prior, doc)
-    out = q.run(case.prepare('compare', str(prior)), settings_loader=lambda: pytest.fail('credential loading'))
-    assert_outcome(out, 'REJECTED', 'accepted_replay_not_pass')
+    entry = doc['outputs']['database.sqlite']
+    if fault == 'omitted-check':
+        del doc['checks']['custody']
+    elif fault == 'empty-outputs':
+        doc['outputs'] = {}
+    elif fault == 'invalid-name':
+        doc['outputs'] = {'../database.sqlite': entry}
+    elif fault == 'invalid-size':
+        entry['bytes'] = True
+    elif fault == 'invalid-digest':
+        entry['sha256'] = 'invalid'
+    write(prior, doc)
+    calls, settings = [], []
+    def settings_loader():
+        settings.append('loaded')
+        pytest.fail('Credentials after invalid prior receipt')
+    out = q.run(case.prepare('compare', str(prior)), settings_loader=settings_loader,
+                transport=httpx.MockTransport(handler_for(case, calls)))
+    reason = 'accepted_replay_not_pass' if fault == 'omitted-check' else 'accepted_replay_outputs'
+    assert_outcome(out, 'REJECTED', reason)
+    assert calls == settings == []
 
 
-def test_response_retention_failure_prevents_another_dispatch(case, monkeypatch):
+@pytest.mark.parametrize('fault', ['response-storage', 'directory-during-get'])
+def test_response_retention_failure_prevents_another_dispatch(case, monkeypatch, fault):
     first = q.run(case.prepare()); assert_outcome(first, 'PASS')
+    args = case.prepare('compare', first['receipt'])
+    output, moved = output_path(args), case.root/'moved'
     original = q.os.open
     def storage_failure(path, flags, *args, **kwargs):
         if str(path).endswith('response-01.raw'):
             raise OSError('synthetic storage error')
         return original(path, flags, *args, **kwargs)
-    monkeypatch.setattr(q.os, 'open', storage_failure)
+    if fault == 'response-storage':
+        monkeypatch.setattr(q.os, 'open', storage_failure)
+    def change(request, count):
+        if fault == 'directory-during-get' and count == 1:
+            output.rename(moved)
+            output.mkdir(mode=0o700)
     calls = []
-    out = q.run(case.prepare('compare', first['receipt']), settings_loader=lambda: Settings(api_key='synthetic', secret_key='synthetic'),
-                transport=httpx.MockTransport(handler_for(case, calls)))
+    out = q.run(args, settings_loader=lambda: Settings(api_key='synthetic', secret_key='synthetic'),
+                transport=httpx.MockTransport(handler_for(case, calls, change)))
     assert out['status'] != 'PASS'
     assert calls == [('GET', '/v2/account')]
+    if fault == 'directory-during-get':
+        assert_outcome(out, 'FAIL', 'output_replaced')
+        assert out['receipt'] is None and out['receipt_sha256'] is None
+        assert list(output.iterdir()) == []
+        assert (moved/'database.sqlite').is_file() and (moved/'dispatch-01.json').is_file()
+        assert not list(moved.glob('response-*')) and not (moved/'receipt.json').exists()
 
 
 def test_enabled_order_control_is_rejected_without_dispatch(case):
@@ -689,9 +1363,16 @@ def test_reopen_failure_after_accepted_receipt_still_prevents_credentials(case, 
             raise OSError('synthetic reopen persistence failure')
         return original(*args, **kwargs)
     monkeypatch.setattr(activity_validation, 'import_capture', fail_reopen)
-    out = q.run(case.prepare('compare', first['receipt']), settings_loader=lambda: pytest.fail('credentials after failed reopen'))
+    settings, calls = [], []
+
+    def settings_loader():
+        settings.append('loaded')
+        pytest.fail('Credentials after failed reopen')
+
+    out = q.run(case.prepare('compare', first['receipt']), settings_loader=settings_loader,
+                transport=httpx.MockTransport(handler_for(case, calls)))
     assert_outcome(out, 'ERROR', 'unexpected_failure')
-    assert count == 2
+    assert count == 2 and settings == calls == []
 
 
 def test_numeric_json_checkpoint_quantity_is_rejected(case):
