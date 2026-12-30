@@ -1,15 +1,19 @@
 """Select G3 evidence from a sealed SQLite image. Never open a ledger path."""
 from contextlib import closing
 import math
+from pathlib import Path
 import sqlite3
 import struct
 
 from . import activity_qualification as q
 from .activity_projection import canonical, instant
+from .config import PAPER_URL
 from .evidence_codec import MAGIC, REFERENCE, unpack_text
 
 REQUIRED_STATE = ('mode', 'account_binding', 'account_snapshot')
 JSON_FIELDS = {'payload', 'context', 'request', 'raw'}
+ACCOUNT, POSITIONS, ACTIVITY = '/v2/account', '/v2/positions', '/v2beta1/events/activities'
+ROUTES = [ACCOUNT, POSITIONS, ACTIVITY, POSITIONS, ACCOUNT]
 
 
 def complete(ok, reason):
@@ -29,6 +33,15 @@ def check_snapshot(snapshot, account, captured_at):
     q.dec(identity['cash'])
     complete(type(snapshot['positions']) is list, 'snapshot_positions')
     q.positions(snapshot)
+
+
+def check_custody_point(point, account, observed_at):
+    working = point.get('working_orders')
+    complete(type(working) is list and type(point.get('snapshot')) is dict, 'custody_point')
+    for order in working:
+        client = order.get('client_id') if isinstance(order, dict) else order
+        complete(isinstance(client, str) and bool(client.strip()), 'custody_client_id')
+    check_snapshot(point['snapshot'], account, observed_at)
 
 
 def declared_type(table, field):
@@ -58,30 +71,37 @@ class DecodeBudget:
     def __init__(self, limit):
         self.remaining = limit
 
-    def text(self, db, value):
-        if isinstance(value, str):
-            size = len(value.encode())
-        else:
-            complete(isinstance(value, bytes), 'encoded_text')
-            prefix, size = value, len(value)
-            if value.startswith(REFERENCE):
-                row = db.execute('SELECT substr(payload,1,?),length(payload) FROM evidence_blobs '
-                                 'WHERE sha256=?', (len(MAGIC) + 4, value[len(REFERENCE):])).fetchone()
-                complete(row is not None, 'missing_blob')
-                prefix, size = row
-            complete(isinstance(prefix, bytes), 'invalid_blob')
-            if prefix.startswith(MAGIC):
-                complete(len(prefix) >= len(MAGIC) + 4, 'truncated_blob')
-                size = struct.unpack_from('>I', prefix, len(MAGIC))[0]
+    def charge(self, size):
         complete(0 <= size <= self.remaining, 'decoded_limit')
         self.remaining -= size
+
+    def text(self, db, value):
+        if isinstance(value, str):
+            self.charge(len(value.encode()))
+            return value
+        complete(isinstance(value, bytes), 'encoded_text')
+        prefix, size = value, len(value)
+        if value.startswith(REFERENCE):
+            row = db.execute('SELECT substr(payload,1,?),length(payload) FROM evidence_blobs '
+                             'WHERE sha256=?', (len(MAGIC) + 4, value[len(REFERENCE):])).fetchone()
+            complete(row is not None, 'missing_blob')
+            prefix, size = row
+        complete(isinstance(prefix, bytes), 'invalid_blob')
+        complete(size <= self.remaining, 'decoded_limit')
+        if prefix.startswith(MAGIC):
+            complete(len(prefix) >= len(MAGIC) + 4, 'truncated_blob')
+            size = struct.unpack_from('>I', prefix, len(MAGIC))[0]
+        self.charge(size)
         return unpack_text(value, db)
 
 
 def selected_state(db, budget):
     keys = REQUIRED_STATE + q.OPTIONAL_STATE
     query = 'SELECT key,value FROM state WHERE key IN (' + ','.join('?' for _ in keys) + ')'
-    state = {k: document(budget.text(db, v)) for k, v in db.execute(query, keys)}
+    state = {}
+    for key, value in db.execute(query, keys):
+        budget.charge(len(key.encode()))
+        state[key] = document(budget.text(db, value))
     complete(set(REQUIRED_STATE) <= state.keys(), 'required_state')
     checkpoint = state.get('custody_checkpoint', {'seqs': []})
     seqs = checkpoint['seqs']
@@ -106,15 +126,14 @@ def decoded_row(db, table, row, account, captured_at, budget):
             complete(type(value) is int, 'integer_key')
         else:
             complete(isinstance(value, str), 'text_field')
+            budget.charge(len(value.encode()))
             if field in ('at', 'created_at', 'updated_at'):
                 complete(instant(value) <= instant(captured_at), 'future_row')
     if table == 'events':
-        point = parsed['payload']
-        complete(values['type'] == 'custody_snapshot' and type(point['working_orders']) is list,
-                 'checkpoint_payload')
-        check_snapshot(point['snapshot'], account, captured_at)
+        complete(values['type'] == 'custody_snapshot', 'checkpoint_payload')
+        check_custody_point(parsed['payload'], account, values['at'])
     elif table == 'observations' and values['outcome'] == 'approved':
-        check_snapshot(parsed['context']['snapshot'], account, captured_at)
+        check_custody_point(parsed['context'], account, values['at'])
     return values
 
 
@@ -188,18 +207,46 @@ def reconcile_handoff(directory, request_raw, receipt_raw, proposed_inputs, *,
     q.require(q.sha(receipt_raw) == receipt_pin and q.sha(request_raw) == request_pin,
               'handoff_pin', 'FAIL')
     request, receipt = document(request_raw), document(receipt_raw)
+    q.shape(receipt, 'schema version request_sha256 attempt launch account inputs source_sha256 '
+            'environment responses outputs requires_supervisor_acceptance g3_accepted', 'producer_receipt')
+    q.require(receipt['schema'] == 'g3-v2-producer-inventory' and type(receipt['version']) is int
+              and receipt['version'] == 1 and receipt['requires_supervisor_acceptance'] is True
+              and receipt['g3_accepted'] is False, 'handoff_receipt', 'FAIL')
     args = request['invocation']['arguments']
     q.require(receipt['request_sha256'] == request_pin and args[-1] == str(directory)
               and request['attempt'] == receipt['attempt'], 'handoff_attempt', 'FAIL')
+    launch = q.shape(receipt['launch'], 'request_sha256 supervision child_pid child_identity_sha256', 'launch')
+    q.require(receipt['account'] == request['account'] and receipt['source_sha256'] == q.digest(request['source'])
+              and canonical(receipt['environment']) == canonical(request['environment'])
+              and canonical(receipt['inputs']) == canonical(request['inputs'])
+              and launch['request_sha256'] == request_pin
+              and canonical(launch['supervision']) == canonical(request['supervision']),
+              'handoff_bindings', 'FAIL')
     # Compare an externally verified supervision record. Never derive it from
     # a producer directory or infer success from the presence of a receipt.
     expected_completion = {'request_sha256': request_pin, 'receipt_sha256': receipt_pin,
-                           'launch_sha256': q.digest(receipt['launch']), 'exit_code': 0,
+                           'launch_sha256': q.digest(launch), 'exit_code': 0,
                            'status': 'CAPTURED', 'within_deadline': True, 'reaped': True,
                            'uninterrupted': True, 'cleanup': []}
     complete(canonical(completion) == canonical(expected_completion), 'supervisor_completion')
+    responses, outputs = receipt['responses'], receipt['outputs']
+    q.require(type(responses) is list and len(responses) == len(ROUTES), 'handoff_responses', 'FAIL')
+    q.require(type(outputs) is dict, 'handoff_outputs', 'FAIL')
+    for index, (record, route) in enumerate(zip(responses, ROUTES), 1):
+        name = f'response-{index}.raw'
+        params = {key: request[key] for key in ('since', 'until')} if route == ACTIVITY else {}
+        q.require(type(record) is dict and record.get('method') == 'GET' and record.get('host') == PAPER_URL
+                  and record.get('path') == route and record.get('params') == params and record.get('body') == name
+                  and record.get('complete') is True and type(record.get('status')) is int and record['status'] == 200
+                  and all(isinstance(record.get(key), str) and record[key] for key in
+                          ('started_at', 'sent_at', 'ended_at', 'closed_at', 'received_at'))
+                  and type(record.get('retained_bytes')) is int and record['retained_bytes'] > 0
+                  and outputs.get(name, {}).get('bytes') == record['retained_bytes']
+                  and f'dispatch-{index}.json' in outputs, 'handoff_responses', 'FAIL')
+
     proposed = {i['path']: i for i in proposed_inputs}
     q.require(len(proposed) == len(proposed_inputs), 'duplicate_handoff_path')
+    q.require(request['inputs']['snapshot']['path'] not in proposed, 'handoff_inventory', 'FAIL')
 
     def check(path, meta, role='support'):
         expected = {'path': str(path), 'role': role, 'bytes': meta['bytes'], 'sha256': meta['sha256']}
@@ -211,6 +258,13 @@ def reconcile_handoff(directory, request_raw, receipt_raw, proposed_inputs, *,
             check(entry['path'], entry)
     check(directory / 'receipt.json', {'bytes': len(receipt_raw), 'sha256': receipt_pin})
     roles = {'activity-sse.json': 'capture', 'ledger-selected-readonly.json': 'ledger', 'response-3.raw': 'raw'}
-    q.require(roles.keys() <= receipt['outputs'].keys(), 'handoff_outputs', 'FAIL')
-    for name, meta in receipt['outputs'].items():
+    q.require(roles.keys() <= outputs.keys(), 'handoff_outputs', 'FAIL')
+    for name, meta in outputs.items():
+        q.require(Path(name).name == name and name not in ('.', '..', 'receipt.json'), 'handoff_outputs', 'FAIL')
         check(directory / name, meta, roles.get(name, 'support'))
+    for name in proposed:
+        path = Path(name)
+        q.require(path.anchor == '/' and str(path) == name and '..' not in path.parts, 'handoff_inventory', 'FAIL')
+        if path.is_relative_to(directory):
+            q.require(path.parent == directory and path.name in outputs.keys() | {'receipt.json'},
+                      'handoff_inventory', 'FAIL')

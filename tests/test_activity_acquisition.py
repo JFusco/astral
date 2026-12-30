@@ -1,13 +1,20 @@
 """G3 producer through a synthetic supervisor pipe, generated ledger and HTTPX."""
 import asyncio
+from contextlib import closing
 import json
 import os
 import signal
 from pathlib import Path
+from select import select
+import sqlite3
+import ssl
 import subprocess
 import sys
+from threading import Event, Thread
 from uuid import uuid4
 
+from anyio import BrokenResourceError
+import httpcore
 import httpx
 import pytest
 
@@ -50,10 +57,15 @@ class Attempt:
         self.path = root/'snapshot'/'backup.sqlite'
         for p in (self.request, self.path, self.output):
             p.parent.mkdir(mode=0o700)
-        write(self.path, image(root, self.ledger))
+        raw = image(root, self.ledger)
+        write(self.path, raw)
         account = self.ledger['account']
-        typed = {k: {'columns': list(columns), 'rows': len(self.ledger['rows'].get(k, [])),
-                     'sha256': q.sha(k.encode())} for k, columns in acq.RECOVERY_COLUMNS.items()}
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.deserialize(raw)
+            typed = {table: {'columns': [row[1] for row in db.execute(f'PRAGMA table_info({table})')],
+                             'rows': db.execute(f'SELECT count(*) FROM {table}').fetchone()[0],
+                             'sha256': q.sha(table.encode())}
+                     for table in (*q.TABLES, 'state', 'shadow', 'timing', 'research', 'news')}
         attempt = str(uuid4())
         self.recovery = {'original': typed, 'restored': json.loads(encode(typed)), 'attempt': attempt,
                          'source_sha256': q.digest(source), 'method_sha256': '5'*64,
@@ -81,6 +93,13 @@ class Attempt:
         self.calls, self.loaded = [], []
         self.response = self.transport
         self.stream = None
+        self.history_basis = b'history_basis'
+
+    def replace_snapshot(self):
+        root = self.root/'replacement'
+        root.mkdir()
+        write(self.path, image(root, self.ledger))
+        self.recovery['snapshot_sha256'] = self.history['snapshot_sha256'] = entry(self.path)['sha256']
 
     def args(self):
         args = ['--request-file', str(self.request), '--request-sha256', '',
@@ -94,7 +113,7 @@ class Attempt:
             inputs[role] = entry(path)
         for role in ('recovery_basis', 'history_basis', 'supervisor_basis'):
             path = self.request.parent / role
-            write(path, role.encode())
+            write(path, self.history_basis if role == 'history_basis' else role.encode())
             inputs[role] = entry(path)
         write(self.request, self.r)
         args[3] = entry(self.request)['sha256']
@@ -117,7 +136,7 @@ class Attempt:
             return httpx.Response(200, headers={'content-type': 'text/event-stream', 'transfer-encoding': 'chunked'}, stream=self.stream)
         pytest.fail('unexpected request')
 
-    def run(self, args=None, *, grant=None, closed=False, settings=DUMMY):
+    def run(self, args=None, *, grant=None, closed=False, settings=DUMMY, transport_factory=httpx.MockTransport):
         args = self.args() if args is None else args
         def handler(request):
             self.calls.append((request.method, request.url))
@@ -127,10 +146,12 @@ class Attempt:
             return settings
         read, self.writer = os.pipe()
         try:
-            os.write(self.writer, ((grant or q.digest(acq.launch_record(args[3], self.r['supervision'])))+'\n').encode())
+            if grant is not False:
+                token = grant or q.digest(acq.launch_record(args[3], self.r['supervision']))
+                os.write(self.writer, (token + '\n').encode())
             if closed:
                 self.stop()
-            return acq.run(args, grant_fd=read, settings_loader=loader, transport=httpx.MockTransport(handler))
+            return acq.run(args, grant_fd=read, settings_loader=loader, transport=transport_factory(handler))
         finally:
             os.close(read)
             if self.writer is not None:
@@ -157,7 +178,11 @@ def attempt(tmp_path, monkeypatch, source):
 def test_full_bracket_preserves_original_stream_duplicates_and_input_bytes(attempt):
     a = attempt
     a.events[1]['comment'] = 'café'
+    a.events[2]['details'] = {}
+    a.events[4]['details'] = {'order_id': 'o-sell'}
     a.events.append(a.events[1])
+    original_stream = a.events_body().replace(b'data:', b'event: activity\r\nid: delivery\r\ndata:', 1)
+    a.stream = Split(original_stream)
     original = entry(a.path)
     result = a.run()
     assert result['status'] == 'CAPTURED' and result['g3_accepted'] is False, result
@@ -179,8 +204,8 @@ def test_full_bracket_preserves_original_stream_duplicates_and_input_bytes(attem
         assert path.stat().st_mode & 0o077 == 0
         assert DUMMY.secret_key.encode() not in path.read_bytes()
     capture = json.loads((a.output/'activity-sse.json').read_bytes())
-    assert (a.output/'response-3.raw').read_bytes() == a.events_body()
-    assert capture['raw_sha256'] == q.sha(a.events_body()) and capture['raw_bytes'] == len(a.events_body())
+    assert (a.output/'response-3.raw').read_bytes() == original_stream
+    assert capture['raw_sha256'] == q.sha(original_stream) and capture['raw_bytes'] == len(original_stream)
     assert capture['events'] == a.events and (capture['delivered_count'], capture['distinct_count']) == (6, 5)
 
 
@@ -227,6 +252,39 @@ def test_actual_producer_documents_replay_with_separately_supplied_synthetic_exp
         reconcile_handoff(a.output, a.request.read_bytes(), inventory,
                           [item for item in entries if item['role'] != 'raw'], **pins)
     reconcile_handoff(a.output, a.request.read_bytes(), inventory, entries, **pins)
+    for field_path, value, reason in [
+        (('schema',), 'other', 'handoff_receipt'),
+        (('version',), True, 'handoff_receipt'),
+        (('requires_supervisor_acceptance',), False, 'handoff_receipt'),
+        (('g3_accepted',), True, 'handoff_receipt'),
+        (('account',), 'other', 'handoff_bindings'),
+        (('source_sha256',), '1'*64, 'handoff_bindings'),
+        (('environment', 'python'), 'other', 'handoff_bindings'),
+        (('inputs', 'snapshot', 'bytes'), 1, 'handoff_bindings'),
+        (('launch', 'request_sha256'), '2'*64, 'handoff_bindings'),
+        (('launch', 'supervision', 'qualified'), False, 'handoff_bindings'),
+        (('responses',), json.loads(inventory)['responses'][:-1], 'handoff_responses'),
+        (('responses', 2, 'complete'), False, 'handoff_responses'),
+        (('responses', 2, 'params', 'since'), at(0), 'handoff_responses'),
+    ]:
+        changed = json.loads(inventory)
+        section = changed
+        for key in field_path[:-1]:
+            section = section[key]
+        section[field_path[-1]] = value
+        raw = encode(changed)
+        pin = q.sha(raw)
+        matching_completion = {**completion, 'receipt_sha256': pin, 'launch_sha256': q.digest(changed['launch'])}
+        with pytest.raises(q.QualificationError, match=reason):
+            reconcile_handoff(a.output, a.request.read_bytes(), raw, entries, request_pin=pins['request_pin'],
+                              receipt_pin=pin, completion=matching_completion)
+    extra = a.output/'unexpected.json'
+    write(extra, {})
+    for path in (a.path, extra):
+        with pytest.raises(q.QualificationError, match='handoff_inventory'):
+            reconcile_handoff(a.output, a.request.read_bytes(), inventory,
+                              [*entries, {'role': 'support', **entry(path)}], **pins)
+    extra.unlink()
     answers['inputs'] = [i for i in entries if i['role'] not in ('mapping', 'expectations')]
     answers['capture_id'] = a.r['attempt']
     answers['history']['since'] = SINCE
@@ -317,6 +375,36 @@ def test_exact_approval_is_required_before_credentials(attempt, fault):
     assert result['status'] != 'CAPTURED' and not a.loaded and not a.calls
 
 
+@pytest.mark.parametrize('deliver', [True, False], ids=['delayed-grant', 'absent-grant'])
+def test_launch_grant_wait_is_bounded_and_accepts_late_delivery(attempt, monkeypatch, deliver):
+    a = attempt
+    args = a.args()
+    grant = (q.digest(acq.launch_record(args[3], a.r['supervision'])) + '\n').encode()
+    waiting = Event()
+    waits = []
+    def observe(reads, writes, errors, timeout):
+        if timeout:
+            waits.append(timeout)
+            waiting.set()
+        return select(reads, writes, errors, timeout)
+    def send():
+        if waiting.wait(timeout=1):
+            os.write(a.writer, grant)
+    monkeypatch.setattr(acq.select, 'select', observe)
+    monkeypatch.setattr(acq, 'GRANT_SECONDS', 0.5 if deliver else 0.01)
+    if deliver:
+        sender = Thread(target=send)
+        sender.start()
+        try:
+            assert a.run(args, grant=False)['status'] == 'CAPTURED'
+        finally:
+            sender.join()
+    else:
+        assert a.run(args, grant=False)['reason'] == 'launch_grant'
+        assert not a.loaded and not a.calls
+    assert waits == [acq.GRANT_SECONDS]
+
+
 def test_effective_order_switch_rejects_without_a_dispatch(attempt):
     result = attempt.run(settings=Settings(api_key='test', secret_key='secret', enable_orders=True))
     assert result['reason'] == 'effective_controls' and attempt.loaded and not attempt.calls
@@ -353,13 +441,29 @@ def test_invalid_response_ends_the_attempt_without_retry(attempt, ordinal, reply
     lambda events: events.append({**events[1], 'qty': '4'}),
     lambda events: events[1].update(qty='0.01'),
     lambda events: events[2].update(activity_type='UNKNOWN'),
-], ids=['no-funding', 'missing-fee', 'wrong-owner', 'correction', 'after-cut', 'revised', 'underfill', 'unknown'])
+    lambda events: events[2].update(currency='ETH'),
+    lambda events: events[2]['details'].update(parent_id='sell', order_id='o-sell'),
+    lambda events: events[4]['details'].update(parent_id='missing'),
+    lambda events: events[1].update(net_amount='100'),
+    lambda events: events[3].update(net_amount='-89'),
+], ids=['no-funding', 'missing-fee', 'wrong-owner', 'correction', 'after-cut', 'revised', 'underfill', 'unknown',
+        'fee-denomination', 'asset-fee-linked-to-sell', 'missing-parent', 'positive-buy-net', 'negative-sell-net'])
 def test_finite_sse_without_supported_history_cannot_be_accepted(attempt, change):
     change(attempt.events)
     result = attempt.run()
-    assert result['status'] in ('INCOMPLETE', 'FAIL')
+    assert result['status'] in ('INCOMPLETE', 'FAIL') and len(attempt.calls) == 3
     assert (attempt.output/'response-3.raw').read_bytes() == attempt.events_body()
     assert not (attempt.output/'receipt.json').exists()
+
+
+@pytest.mark.parametrize('notice', [b'event: error', b'event: dropped-messages', b'event: message_dropped'])
+def test_provider_notice_stops_after_activity_and_preserves_original_bytes(attempt, notice):
+    original = attempt.events_body().replace(b'data:', notice + b'\r\ndata:', 1)
+    attempt.stream = Split(original)
+    result = attempt.run()
+    assert result['reason'] == 'provider_notice' and len(attempt.calls) == 3
+    assert result['receipt_sha256'] is None
+    assert (attempt.output/'response-3.raw').read_bytes() == original
 
 
 @pytest.mark.parametrize('budget', ['response_bytes', 'total_response_bytes'])
@@ -394,7 +498,85 @@ def test_interruption_preserves_the_prefix_and_requires_a_new_attempt(attempt, f
     assert a.run()['status'] == 'CAPTURED'
 
 
-@pytest.mark.parametrize('fault', ['supervisor', 'source', 'snapshot', 'output', 'ledger', 'clock'])
+def assert_incomplete(result, reason):
+    assert (result['status'], result['reason'], result['exit_code']) == ('INCOMPLETE', reason, 3)
+    assert result['missing_evidence'] == [reason]
+    assert result['receipt_sha256'] is None
+
+
+def cancel_tls_read():
+    try:
+        raise ssl.SSLWantReadError()
+    except ssl.SSLWantReadError:
+        raise asyncio.CancelledError()
+
+
+def time_out_tls_read():
+    try:
+        cancel_tls_read()
+    except asyncio.CancelledError:
+        raise TimeoutError()
+
+
+def reset_socket_read():
+    try:
+        raise IndexError()
+    except IndexError:
+        try:
+            raise ConnectionResetError()
+        except ConnectionResetError as exc:
+            raise BrokenResourceError() from exc
+
+
+@pytest.mark.parametrize('http_error,core_error,lower_failure,reason', [
+    pytest.param(httpx.ReadTimeout, httpcore.ReadTimeout, None, 'timeout', id='read-timeout'),
+    pytest.param(httpx.RemoteProtocolError, httpcore.RemoteProtocolError, None, 'transport', id='truncated-stream'),
+    pytest.param(httpx.ReadTimeout, httpcore.ReadTimeout, time_out_tls_read, 'timeout', id='tls-timeout'),
+    pytest.param(httpx.ReadError, httpcore.ReadError, reset_socket_read, 'transport', id='socket-reset'),
+])
+def test_translated_transport_error_reports_incomplete_evidence(attempt, http_error, core_error, lower_failure, reason):
+    def response(request):
+        try:
+            if lower_failure is None:
+                raise core_error()
+            try:
+                lower_failure()
+            except Exception as exc:
+                raise core_error() from exc
+        except core_error as exc:
+            raise http_error('synthetic transport interruption') from exc
+
+    attempt.response = response
+    assert_incomplete(attempt.run(), reason)
+    assert len(attempt.calls) == 1
+
+
+def test_tls_read_cancellation_reports_incomplete_evidence(attempt):
+    attempt.response = lambda request: cancel_tls_read()
+    assert_incomplete(attempt.run(), 'cancelled')
+    assert len(attempt.calls) == 1
+
+
+def test_source_command_failure_reports_incomplete_without_dispatch(attempt, monkeypatch):
+    def unavailable():
+        raise subprocess.CalledProcessError(1, ['git', 'ls-files'])
+
+    monkeypatch.setattr(q, 'source_identity', unavailable)
+    assert_incomplete(attempt.run(), 'source_unavailable')
+    assert not attempt.loaded and not attempt.calls
+
+
+def test_snapshot_open_failure_reports_incomplete_without_dispatch(attempt, monkeypatch):
+    def unreadable(database):
+        assert database == ':memory:'
+        raise sqlite3.DatabaseError()
+
+    monkeypatch.setattr(sqlite3, 'connect', unreadable)
+    assert_incomplete(attempt.run(), 'snapshot_evidence')
+    assert not attempt.loaded and not attempt.calls
+
+
+@pytest.mark.parametrize('fault', ['supervisor', 'source', 'snapshot', 'output', 'output-parent', 'ledger', 'clock'])
 def test_loss_of_custody_blocks_success(attempt, monkeypatch, fault):
     a = attempt
     def damage(request):
@@ -408,6 +590,8 @@ def test_loss_of_custody_blocks_success(attempt, monkeypatch, fault):
             elif fault == 'output':
                 a.output.rename(a.output.with_name('displaced'))
                 a.output.mkdir(mode=0o700)
+            elif fault == 'output-parent':
+                a.output.parent.chmod(0o750)
             elif fault == 'ledger':
                 path = a.output/'ledger-selected-readonly.json'
                 path.write_bytes(path.read_bytes())
@@ -420,11 +604,17 @@ def test_loss_of_custody_blocks_success(attempt, monkeypatch, fault):
     assert len(a.calls) == 1
 
 
-def test_reflected_credentials_are_never_retained(attempt):
+@pytest.mark.parametrize('encoding', ['utf-8', 'utf-16', 'utf-16-le', 'utf-32', 'utf-32-be'])
+@pytest.mark.parametrize('token', [DUMMY.api_key, DUMMY.secret_key], ids=['key', 'secret'])
+def test_reflected_credentials_are_never_retained(attempt, encoding, token):
     a = attempt
-    a.response = lambda req: httpx.Response(200, json={'body': DUMMY.secret_key})
-    assert a.run()['reason'] == 'credential_echo'
-    assert all(DUMMY.secret_key.encode() not in p.read_bytes() for p in a.output.iterdir())
+    body = json.dumps({**a.snapshot['account'], 'echo': token}).encode(encoding)
+    a.response = lambda req: httpx.Response(200, content=body, headers={'content-type': 'application/json'})
+    result = a.run()
+    assert result['reason'] == ('credential_echo' if encoding == 'utf-8' else 'response_encoding')
+    assert len(a.calls) == 1 and result['receipt_sha256'] is None
+    assert not (a.output/'response-1.raw').exists()
+    assert all(token.encode(encoding) not in p.read_bytes() for p in a.output.iterdir())
 
 
 def test_unapproved_cli_cannot_activate_or_echo_arbitrary_arguments():
@@ -445,6 +635,52 @@ def test_insufficient_provenance_and_snapshot_budget_stop_before_settings(attemp
     change(attempt)
     assert attempt.run()['reason'] == reason
     assert not attempt.calls and not attempt.loaded
+
+
+def test_digest_bound_inception_inclusion_admits_equal_lower_bound(attempt):
+    attempt.r['since'] = attempt.history['covered_since'] = at(0)
+    attempt.history['inception_inclusive'] = True
+    attempt.history_basis = encode({'account': attempt.r['account'], 'since': at(0), 'inception_inclusive': True})
+    attempt.history['evidence_sha256'] = q.sha(attempt.history_basis)
+    assert attempt.run()['status'] == 'CAPTURED'
+    assert attempt.calls[2][1] == httpx.URL(q.PAPER_URL + acq.ACTIVITY, params={'since': at(0), 'until': at(16)})
+
+
+@pytest.mark.parametrize('field,value', [
+    ('symbol', 'ETH/USD'), ('side', 'sell'), ('at', 'invalid'), ('at', at(5)),
+    ('price', None), ('price', '0'), ('value', None), ('value', '-1'), ('value', '99'),
+], ids=['symbol', 'side', 'invalid-clock', 'future-execution', 'missing-price', 'zero-price',
+        'missing-value', 'negative-value', 'inexact-value'])
+def test_unusable_fills_stop_before_settings(attempt, field, value):
+    row = attempt.ledger['rows']['fills'][0]
+    fill = json.loads(row['payload'])
+    if value is None:
+        del fill[field]
+    else:
+        fill[field] = value
+    row['payload'] = json.dumps(fill)
+    attempt.replace_snapshot()
+    result = attempt.run()
+    assert result['status'] == 'INCOMPLETE' and not attempt.loaded and not attempt.calls
+    assert result['receipt_sha256'] is None and (attempt.output/'ledger-selected-readonly.json').exists()
+
+
+def test_unusable_referenced_point_stops_before_settings(attempt):
+    row = attempt.ledger['rows']['events'][0]
+    point = json.loads(row['payload'])
+    del point['working_orders']
+    row['payload'] = json.dumps(point)
+    attempt.replace_snapshot()
+    assert attempt.run()['reason'] == 'custody_point'
+    assert not attempt.loaded and not attempt.calls
+
+
+def test_ordinary_text_decode_budget_stops_before_settings(attempt):
+    attempt.ledger['rows']['orders'][0]['status'] = 'x' * 12000
+    attempt.r['limits'].update(decoded_bytes=10000, export_bytes=30000)
+    attempt.replace_snapshot()
+    assert attempt.run()['reason'] == 'decoded_limit'
+    assert not attempt.loaded and not attempt.calls
 
 
 def test_matching_balances_and_normal_eof_cannot_hide_omitted_movements(attempt):
@@ -507,8 +743,51 @@ def test_storage_loss_after_dispatch_blocks_further_access(attempt, monkeypatch)
         return save(self, name, raw)
     monkeypatch.setattr(acq.Journal, 'save', fail_body)
     result = attempt.run()
-    assert result['status'] == 'ERROR' and len(attempt.calls) == 2
+    assert result['status'] == 'ERROR' and result['reason'] == 'acquisition_error'
+    assert result['exit_code'] == 4 and len(attempt.calls) == 2
     assert DUMMY.secret_key not in (attempt.output/'failure.json').read_text()
+
+
+@pytest.mark.parametrize('artifact', ['ledger', 'opening-response'])
+def test_durable_wrong_bytes_block_the_next_gate(attempt, monkeypatch, artifact):
+    write_synced = q.write_synced
+    opening = encode(attempt.snapshot['account'])
+    def corrupt(stream, raw):
+        if ((artifact == 'ledger' and b'"schema":"g3-v2-selected-ledger"' in raw)
+                or (artifact == 'opening-response' and raw == opening)):
+            raw = raw[:-1] + b' '
+        write_synced(stream, raw)
+    monkeypatch.setattr(q, 'write_synced', corrupt)
+    result = attempt.run()
+    started = artifact == 'opening-response'
+    assert result['status'] == 'FAIL' and result['reason'] == 'artifact_changed'
+    assert len(attempt.loaded) == len(attempt.calls) == int(started)
+    assert result['receipt_sha256'] is None
+
+
+@pytest.mark.parametrize('when', ['before-settings', 'during-publication'])
+def test_output_parent_must_stay_private(attempt, monkeypatch, when):
+    def widen(parent):
+        parent.chmod(0o750)
+    if when == 'before-settings':
+        authorized = acq.authorized_orders
+        def orders(ledger):
+            widen(attempt.output.parent)
+            return authorized(ledger)
+        monkeypatch.setattr(acq, 'authorized_orders', orders)
+    else:
+        close_directory = acq.Destination.close_directory
+        def close(directory):
+            close_directory(directory)
+            widen(directory.path.parent)
+        monkeypatch.setattr(acq.Destination, 'close_directory', close)
+    result = attempt.run()
+    assert result['reason'] == 'output_parent_changed' and result['receipt_sha256'] is None
+    assert not (attempt.output/'receipt.json').exists()
+    if when == 'before-settings':
+        assert not attempt.loaded and not attempt.calls
+    else:
+        assert len(attempt.calls) == 5
 
 
 def test_deadline_preempts_further_dispatch_using_a_controlled_clock(attempt, monkeypatch):
@@ -524,6 +803,64 @@ def test_deadline_preempts_further_dispatch_using_a_controlled_clock(attempt, mo
         return attempt.transport(req)
     attempt.response = delayed
     assert attempt.run()['reason'] == 'response_deadline' and len(attempt.calls) == 3
+
+
+def test_pending_response_is_cancelled_by_whole_call_deadline(attempt, monkeypatch):
+    class Clock:
+        value = 100.
+        def monotonic(self):
+            return self.value
+    clock = Clock()
+    monkeypatch.setattr(acq, 'time', clock)
+    monkeypatch.setattr(asyncio.BaseEventLoop, 'time', lambda loop: clock.value)
+    attempt.r['limits']['whole_seconds'] = 1
+    cancelled = []
+    class Pending(Split):
+        async def __aiter__(self):
+            yield self.raw
+            loop = asyncio.get_running_loop()
+            loop.call_soon(setattr, clock, 'value', 101.)
+            try:
+                await loop.create_future()
+            except asyncio.CancelledError:
+                cancelled.append(clock.value)
+                raise
+    stream = Pending(b'{')
+    def reply(request):
+        assert 0 < request.extensions['timeout']['read'] <= 1
+        return httpx.Response(200, headers={'content-type': 'application/json', 'content-length': '99'}, stream=stream)
+    attempt.response = reply
+    result = attempt.run()
+    assert result['status'] == 'INCOMPLETE' and result['reason'] == 'timeout'
+    assert cancelled == [101.] and stream.closed and len(attempt.calls) == 1
+    assert (attempt.output/'response-1.raw').read_bytes() == b'{' and result['receipt_sha256'] is None
+
+
+@pytest.mark.parametrize('opening_elapsed', [0, 45], ids=['stream-bound', 'network-bound'])
+def test_continuously_active_stream_cannot_extend_ceiling(attempt, monkeypatch, opening_elapsed):
+    class Clock:
+        value = 0
+        def monotonic(self):
+            return self.value
+    clock = Clock()
+    monkeypatch.setattr(acq, 'time', clock)
+    monkeypatch.setattr(asyncio.BaseEventLoop, 'time', lambda loop: clock.value)
+    class Active(Split):
+        async def __aiter__(self):
+            while clock.value < 65:
+                clock.value += 1
+                yield b': ping\n\n'
+                await asyncio.sleep(0)
+    attempt.stream = Active(b'')
+    def reply(request):
+        if len(attempt.calls) == 2:
+            clock.value = opening_elapsed
+        return attempt.transport(request)
+    attempt.response = reply
+    result = attempt.run()
+    assert result['status'] == 'INCOMPLETE' and result['reason'] == 'response_deadline'
+    assert clock.value == min(opening_elapsed + 30, 60)
+    assert len(attempt.calls) == 3 and attempt.stream.closed and result['receipt_sha256'] is None
 
 
 def test_killed_producer_cannot_issue_an_outcome_even_if_inventory_is_visible(tmp_path):
@@ -583,7 +920,7 @@ def test_process_only_settings_reject_file_configuration_and_never_probe_dotenv(
     assert acq.process_settings() == DUMMY
 
 
-@pytest.mark.parametrize('ending', ['broken-frame', 'cancel', 'close'])
+@pytest.mark.parametrize('ending', ['broken-frame', 'cancel', 'close', 'credential-cancel', 'partial-escape'])
 def test_earlier_contradiction_survives_interrupted_stream(attempt, ending):
     a = attempt
     a.events.append({**a.events[1], 'qty': '4'})
@@ -593,6 +930,12 @@ def test_earlier_contradiction_survives_interrupted_stream(attempt, ending):
             yield self.raw
             if ending == 'cancel':
                 raise asyncio.CancelledError()
+            if ending == 'credential-cancel':
+                yield b'data: {"echo":"' + DUMMY.api_key[:1].encode()
+                raise asyncio.CancelledError()
+            if ending == 'partial-escape':
+                yield b'data: {"echo":"' + DUMMY.secret_key[:8].encode() + rb'\u007'
+                raise httpx.ReadError('interrupted fixture')
             yield b'data: {"bad"'
 
         async def aclose(self):
@@ -602,7 +945,58 @@ def test_earlier_contradiction_survives_interrupted_stream(attempt, ending):
     result = a.run()
     assert result['status'] == 'FAIL' and result['reason'] == 'conflicting_history'
     assert result['secondary'] and DUMMY.secret_key not in str(result)
-    assert not (a.output/'receipt.json').exists()
+    assert result['receipt_sha256'] is None and len(a.calls) == 3
+    if ending in ('credential-cancel', 'partial-escape'):
+        assert 'credential_echo' in result['secondary'] and not (a.output/'response-3.raw').exists()
+    if ending == 'close':
+        assert 'response_close_failed' in result['secondary']
+        assert result['cleanup'] == ['response_close_failed']
+        record = json.loads((a.output/'failure.json').read_bytes())
+        assert record['cleanup'] == result['cleanup']
+        assert 'closed_at' not in record['responses'][-1] and not record['responses'][-1]['complete']
+        assert (a.output/'response-3.raw').read_bytes() == a.events_body() + b'data: {"bad"'
+
+
+def test_transport_close_failure_blocks_publication(attempt):
+    class CannotClose(httpx.MockTransport):
+        async def __aexit__(self, *exc):
+            raise OSError(DUMMY.secret_key)
+    result = attempt.run(transport_factory=CannotClose)
+    assert result['status'] == 'ERROR' and result['reason'] == 'transport_close_failed'
+    assert len(attempt.calls) == 5 and result['receipt_sha256'] is None
+    failure = (attempt.output/'failure.json').read_bytes()
+    assert DUMMY.secret_key.encode() not in failure
+    assert json.loads(failure)['cleanup'] == result['cleanup'] == ['transport_close_failed']
+
+
+def test_account_mismatch_remains_primary_when_transport_close_times_out(attempt):
+    class CloseTimesOut(httpx.MockTransport):
+        async def aclose(self):
+            async with asyncio.timeout(0):
+                await asyncio.sleep(0)
+
+    attempt.response = lambda request: httpx.Response(200, json={'id': 'wrong'})
+    result = attempt.run(transport_factory=CloseTimesOut)
+    assert result['status'] == 'FAIL' and result['reason'] == 'paper_identity'
+    assert 'transport_close_failed' in result['secondary']
+    assert result['cleanup'] == ['transport_close_failed']
+    assert result['receipt_sha256'] is None and len(attempt.calls) == 1
+
+
+def test_publication_mismatch_survives_failed_receipt_revocation(attempt, monkeypatch):
+    close_directory = acq.Destination.close_directory
+    def replace(directory):
+        was_open = directory.fd is not None
+        close_directory(directory)
+        if was_open and (directory.path/'receipt.json').exists():
+            directory.path.rename(directory.path.with_name('displaced'))
+            directory.path.mkdir(mode=0o700)
+    monkeypatch.setattr(acq.Destination, 'close_directory', replace)
+    result = attempt.run()
+    assert result['status'] == 'FAIL' and result['reason'] == 'output_replaced'
+    assert 'receipt_cleanup_failed' in result['secondary']
+    assert 'receipt_cleanup_unconfirmed' in result['cleanup']
+    assert result['receipt_sha256'] is None and len(attempt.calls) == 5
 
 
 @pytest.mark.parametrize('when', ['during', 'after'])

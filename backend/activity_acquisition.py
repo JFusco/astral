@@ -1,5 +1,6 @@
 """One supervised G3 evidence acquisition. No activation, evaluation or orders."""
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import os
 import re
@@ -13,14 +14,13 @@ from uuid import UUID
 import httpx
 
 from . import activity_qualification as q
-from .activity_export import complete, document, selected_ledger
+from .activity_export import ACCOUNT, ACTIVITY, POSITIONS, ROUTES, complete, document, selected_ledger
 from .activity_feed import ATTEMPT_SECONDS, IDLE_SECONDS, STREAM_SECONDS, SSEParser, parse_sse
 from .activity_projection import canonical, digest, instant
 from .config import PAPER_URL, Settings
 
-ACCOUNT, POSITIONS, ACTIVITY = '/v2/account', '/v2/positions', '/v2beta1/events/activities'
-ROUTES = [ACCOUNT, POSITIONS, ACTIVITY, POSITIONS, ACCOUNT]
 NETWORK = {'method': 'GET', 'host': PAPER_URL, 'routes': ROUTES, 'max_gets': len(ROUTES)}
+GRANT_SECONDS = 3
 LIMITS = {'snapshot_bytes': 256 * 1024 * 1024, 'input_bytes': 384 * 1024 * 1024,
           'decoded_bytes': q.DATA_BYTES, 'export_bytes': q.DATA_BYTES, 'response_bytes': q.RAW_BYTES,
           'total_response_bytes': q.DATA_BYTES, 'whole_seconds': 3720}
@@ -46,9 +46,14 @@ def private_path(value, *, existing=True):
     return path
 
 
-def private_directory(fd):
+def private_directory(fd, *, identity=None):
     info = os.fstat(fd)
-    q.require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700, 'private_directory')
+    private = info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
+    if identity is None:
+        q.require(private, 'private_directory')
+    else:
+        q.require(private and q.inode(info) == identity, 'output_parent_changed', 'FAIL')
+    return q.inode(info)
 
 
 class Inputs:
@@ -122,8 +127,9 @@ class Supervision:
         self.deadline = self.start + request['limits']['whole_seconds']
         self.before = instant(request['start_window']['before'])
         self.launch = launch_record(pin, spec)
-        q.require(stat.S_ISFIFO(os.fstat(self.fd).st_mode)
-                  and select.select([self.fd], [], [], 0)[0]
+        wait = min(GRANT_SECONDS, self.deadline - time.monotonic())
+        q.require(wait > 0 and stat.S_ISFIFO(os.fstat(self.fd).st_mode)
+                  and select.select([self.fd], [], [], wait)[0]
                   and os.read(self.fd, 66) == (digest(self.launch) + '\n').encode('ascii'),
                   'launch_grant')
         self.check(starting=True)
@@ -186,7 +192,7 @@ def source_check(r):
 RECOVERY_COLUMNS = {
     **q.TABLES, 'state': ('key', 'value'),
     'shadow': ('id', 'at', 'intent', 'result', 'context', 'input_hash'),
-    'timing': ('id', 'at', 'symbol', 'strategy', 'request', 'context', 'input_hash'),
+    'timing': ('id', 'at', 'symbol', 'strategy', 'result', 'context'),
     'research': ('id', 'at', 'packet', 'result', 'usage'),
     'news': ('id', 'revision', 'payload'),
 }
@@ -229,7 +235,7 @@ def prepare(argv, guard):
     output = private_path(argv[7], existing=False)
     q.require(not os.path.lexists(output), 'output_exists')
     with q.open_directory(output.parent) as parent:
-        private_directory(parent)
+        output_parent = private_directory(parent)
     entries = request['inputs']
     sizes = [e['bytes'] for e in entries.values()]
     complete(all(type(size) is int and size > 0 for size in sizes)
@@ -239,8 +245,12 @@ def prepare(argv, guard):
     q.shape(recovery, 'schema account ledger_id snapshot_sha256 captured_at restored_at verifier '
             'wal_included restore_verified raw_inventory_sha256 row_order_sha256 '
             'attempt source_sha256 method_sha256 original restored integrity_verified typed_comparison_verified', 'recovery')
-    q.shape(history, 'schema account created_at covered_since covered_until verified_at '
-            'snapshot_sha256 zero_origin complete evidence_sha256 movement_refs_sha256 endpoint_available', 'history')
+    history_fields = ('schema account created_at covered_since covered_until verified_at '
+                      'snapshot_sha256 zero_origin complete evidence_sha256 movement_refs_sha256 endpoint_available')
+    if 'inception_inclusive' in history:
+        history_fields += ' inception_inclusive'
+        q.require(type(history['inception_inclusive']) is bool, 'inception_inclusive')
+    q.shape(history, history_fields, 'history')
     check_restore(recovery)
     q.hexsha(recovery['method_sha256'])
     account = request['account']
@@ -261,8 +271,10 @@ def prepare(argv, guard):
     complete(recovery['wal_included'] is True and recovery['restore_verified'] is True
              and instant(recovery['captured_at']) <= instant(recovery['restored_at']) <= approved,
              'unverified_recovery')
+    since, created = instant(request['since']), instant(history['created_at'])
     complete(history['endpoint_available'] is True and history['zero_origin'] is True and history['complete'] is True
-             and instant(history['covered_since']) <= instant(request['since']) < instant(history['created_at'])
+             and instant(history['covered_since']) <= since
+             and (since < created or (since == created and history.get('inception_inclusive') is True))
              and instant(request['until']) <= instant(history['covered_until'])
              <= instant(history['verified_at']) <= approved, 'unsupported_history')
     image = inputs.read(entries['snapshot'], request['limits']['snapshot_bytes'], snapshot=True)
@@ -281,14 +293,29 @@ def prepare(argv, guard):
     complete(history['created_at'] == snapshot['account']['created_at']
              and instant(history['created_at']) <= instant(snapshot['at']) <= instant(request['until']),
              'uncovered_snapshot')
-    return request, inputs, ledger, history, Destination(output, None)
+    return request, inputs, ledger, history, Destination(output, output_parent)
 
 
 class Destination(q.OutputDirectory):
     receipt_id = None
 
+    def __init__(self, path, parent_identity):
+        super().__init__(path, None)
+        self.parent_identity = parent_identity
+
+    def check(self):
+        try:
+            with q.open_directory(self.path.parent) as parent:
+                private_directory(parent, identity=self.parent_identity)
+                current = os.stat(self.path.name, dir_fd=parent, follow_symlinks=False)
+        except OSError as exc:
+            raise q.QualificationError('output_replaced', 'FAIL') from exc
+        self.check_binding(current)
+
     def check_retained_path(self, name, receipt_id, identities, names):
+        self.check()
         super().check_retained_path(name, receipt_id, identities, names)
+        self.check()
         self.receipt_id = receipt_id
 
 
@@ -299,6 +326,7 @@ class Journal:
         self.identities = {}
         self.records = []
         self.contradiction = None
+        self.cleanup = []
 
     def save(self, name, raw):
         dst = self.directory
@@ -306,9 +334,13 @@ class Journal:
         complete(len(raw) <= q.DATA_BYTES, 'artifact_limit')
         with os.fdopen(dst.new_file(name), 'wb') as stream:
             q.write_synced(stream, raw)
-            self.identities[name] = q.file_identity(os.fstat(stream.fileno()))
+            identity = q.file_identity(os.fstat(stream.fileno()))
+        retained, _ = q.read_bytes(name, len(raw), expected_size=len(raw), expected_identity=identity,
+                                   changed_reason='artifact_changed', dir_fd=dst.fd)
+        q.require(retained == raw, 'artifact_changed', 'FAIL')
+        self.identities[name] = identity
         dst.transport_outputs[name] = {'sha256': q.sha(raw), 'bytes': len(raw)}
-        return str(dst.path / name)
+        return retained
 
     def check(self):
         dst = self.directory
@@ -353,7 +385,8 @@ def check_history(events, ledger, orders, history):
     account = ledger['state']['account_snapshot']
     first, last = instant(account['account']['created_at']), instant(account['at'])
     seen, deliveries, traded = {}, {}, {}
-    funding = usd = asset = False
+    trade_orders, fees = {}, {}
+    funding = False
     for event in events:
         ref, delivery = q.text(event['ref_id']), q.text(event['event_id'])
         fingerprint = digest(event)
@@ -373,22 +406,37 @@ def check_history(events, ledger, orders, history):
             complete(owner and owner['client_id'] == details['client_order_id']
                      and owner['symbol'] == q.symbol(details['symbol']) and owner['side'] == details['side']
                      and currency == 'USD' and qty > 0 and price > 0, 'unsupported_trade')
+            complete((owner['side'] == 'buy' and value <= 0) or
+                     (owner['side'] == 'sell' and value >= 0), 'unsupported_trade')
             traded.setdefault(key, {})[ref] = qty
+            trade_orders[ref] = key
         elif kind == 'JNLC':
             complete(qty == 0 and currency == 'USD', 'unsupported_journal')
             funding |= value > 0
         elif kind in ('CFEE', 'FEE'):
             if currency == 'USD':
                 complete(qty == 0 and value < 0, 'unsupported_usd_fee')
-                usd = True
             else:
                 complete(currency in ('BTC', 'ETH', 'SOL') and qty < 0 and value == 0,
                          'unsupported_asset_fee')
-                asset = True
+            fees[ref] = (currency, details)
         else:
             complete(False, 'unsupported_movement')
     complete(digest(sorted(seen)) == history['movement_refs_sha256'], 'movement_coverage')
-    complete(funding and usd and asset and traded, 'missing_economic_examples')
+    eligible = {key: {'USD', order['symbol']} if order['side'] == 'buy' else {'USD'}
+                for key, order in orders.items() if key in traded}
+    all_currencies = set().union(*eligible.values())
+    candidates = set()
+    for currency, details in fees.values():
+        parent, order_id = details.get('parent_id'), details.get('order_id')
+        if parent is not None:
+            key = trade_orders.get(parent)
+            if key is None or order_id not in (None, key):
+                continue
+            order_id = key
+        if currency in (all_currencies if order_id is None else eligible.get(order_id, ())):
+            candidates.add(currency)
+    complete(funding and 'USD' in candidates and bool(candidates - {'USD'}), 'missing_economic_examples')
     for key, order in orders.items():
         complete(sum(traded.get(key, {}).values()) == q.dec(order['filled_qty']), 'trade_coverage')
     return len(seen)
@@ -406,13 +454,18 @@ def authorized_orders(ledger):
             orders[key] = description
     complete(ledger['rows']['fills'] and any(q.dec(o['filled_qty']) > 0 for o in orders.values()),
              'missing_fills')
+    by_client = {order['client_id']: order for order in orders.values()}
     filled = {}
     for row in ledger['rows']['fills']:
         item = document(row['payload'])
         client = row['client_id']
-        complete(item['client_id'] == client and item['source'] == 'alpaca-cumulative-order-readback'
-                 and q.dec(item['quantity']) > 0, 'fill_identity')
-        filled[client] = filled.get(client, 0) + q.dec(item['quantity'])
+        order = by_client.get(client)
+        complete(order and item['client_id'] == client and item['source'] == 'alpaca-cumulative-order-readback'
+                 and q.symbol(item['symbol']) == order['symbol'] and item['side'] == order['side'], 'fill_identity')
+        complete(instant(item['at']) <= instant(row['at']), 'fill_clock')
+        qty, price, value = (q.dec(item[k]) for k in ('quantity', 'price', 'value'))
+        complete(qty > 0 and price > 0 and value > 0 and qty * price == value, 'fill_economics')
+        filled[client] = filled.get(client, 0) + qty
     for order in orders.values():
         complete(filled.pop(order['client_id'], 0) == q.dec(order['filled_qty']), 'fill_coverage')
     complete(not filled, 'unmatched_fill')
@@ -442,15 +495,44 @@ def contradictions(raw, account):
     return None
 
 
-def screen(raw, settings, partial):
-    # Treat JSON unicode escapes as part of the same credential for screening.
-    # Check a separate view only. Never change the retained entity bytes.
-    unescaped = re.sub(rb'\\u00([a-fA-F0-9]{2})', lambda m: bytes([int(m[1], 16)]), raw)
+JSON_ESCAPES = re.compile(rb'\\(?:u00[a-fA-F0-9]{2}|["\\/bfnrt]|(?:u[a-fA-F0-9]{0,3})?\Z)')
+SHORT_ESCAPES = dict(zip(b'"\\/bfnrt', b'"\\/\b\f\n\r\t'))
+
+
+def screen(raw, settings, partial, *, json_response=False):
+    # UTF-16/32 forms of ASCII JSON can conceal otherwise visible credentials.
+    complete(b'\x00' not in raw, 'response_encoding')
+    if json_response:
+        try:
+            raw.decode('utf-8')
+        except UnicodeDecodeError as exc:
+            # An interrupted UTF-8 character does not hide any ASCII header bytes.
+            complete(partial and exc.reason == 'unexpected end of data', 'response_encoding')
+
+    def unescape(match):
+        escape = match[0]
+        if len(escape) == 6:
+            return bytes([int(escape[4:], 16)])
+        if len(escape) == 2 and escape[1] in SHORT_ESCAPES:
+            return bytes([SHORT_ESCAPES[escape[1]]])
+        return b'' if partial else escape
+
+    # Decode only the screening view. Keep the original bytes for retention.
+    unescaped = JSON_ESCAPES.sub(unescape, raw)
     for token in (settings.api_key, settings.secret_key):
         secret = token.encode()
-        if secret in raw or secret in unescaped or (partial and any(unescaped.endswith(secret[:n])
-                                           for n in range(1, min(len(secret), len(raw) + 1)))):
+        if secret in raw or secret in unescaped or (partial and any(
+                raw.endswith(secret[:n]) or unescaped.endswith(secret[:n])
+                for n in range(1, min(len(secret), len(raw) + 1)))):
             complete(False, 'credential_echo')
+
+
+def check_event_notices(raw):
+    notices = {b'error', b'provider error', b'stream error', b'dropped', b'dropped message',
+               b'dropped messages', b'message dropped', b'messages dropped'}
+    for match in re.finditer(rb'(?:\A|[\r\n])event:([^\r\n]*)', raw.removeprefix(b'\xef\xbb\xbf')):
+        name = b' '.join(re.findall(rb'[a-z0-9]+', match[1].lower()))
+        complete(name not in notices, 'provider_notice')
 
 
 class Acquisition:
@@ -467,7 +549,21 @@ class Acquisition:
             complete(time.monotonic() < self.end, 'attempt_deadline')
         return utc
 
-    async def fetch(self, transport, settings, route):
+    @asynccontextmanager
+    async def transport_scope(self, transport):
+        async with asyncio.timeout(self.end - time.monotonic()):
+            await transport.__aenter__()
+        try:
+            yield
+        finally:
+            try:
+                async with asyncio.timeout(self.end - time.monotonic()):
+                    await transport.__aexit__(*sys.exc_info())
+            except BaseException:
+                self.journal.cleanup.append('transport_close_failed')
+                raise q.QualificationError('transport_close_failed', 'ERROR') from None
+
+    async def fetch(self, transport, settings, route, deadline):
         complete(self.remaining > 0, 'response_limit')
         index = len(self.journal.records)
         q.require(index < len(ROUTES) and ROUTES[index] == route, 'route_order')
@@ -475,8 +571,7 @@ class Acquisition:
         request = httpx.Request('GET', PAPER_URL + route, params=params,
                                 headers={'APCA-API-KEY-ID': settings.api_key,
                                          'APCA-API-SECRET-KEY': settings.secret_key,
-                                         'Accept-Encoding': 'identity'},
-                                extensions={'timeout': httpx.Timeout(IDLE_SECONDS).as_dict()})
+                                         'Accept-Encoding': 'identity'})
         q.require(request.method == 'GET' and request.url.copy_with(query=None) == httpx.URL(PAPER_URL + route)
                   and request.headers['host'] == httpx.URL(PAPER_URL).host
                   and request.url.query == str(httpx.QueryParams(params)).encode()
@@ -489,7 +584,9 @@ class Acquisition:
         raw = bytearray()
         source_check(self.request)
         record['sent_at'] = self.verify(starting=True)
-        deadline = min(self.end, time.monotonic() + (STREAM_SECONDS if route == ACTIVITY else ATTEMPT_SECONDS))
+        remaining = deadline - time.monotonic()
+        complete(remaining > 0, 'response_deadline')
+        request.extensions['timeout'] = httpx.Timeout(min(IDLE_SECONDS, remaining)).as_dict()
         response = await transport.handle_async_request(request)
         try:
             record['status'] = response.status_code
@@ -520,52 +617,57 @@ class Acquisition:
             record['ended_at'] = self.guard.check()
         finally:
             try:
-                await response.aclose()
+                async with asyncio.timeout(deadline - time.monotonic()):
+                    await response.aclose()
+            except BaseException:
+                self.journal.cleanup.append('response_close_failed')
+                raise q.QualificationError('response_close_failed', 'ERROR') from None
+            else:
+                record['closed_at'] = now()
             finally:
-                # Never retain headers, exceptions or a literal credential echo.
-                screen(raw, settings, 'ended_at' not in record)
+                body = bytes(raw)
                 if route == ACTIVITY:
-                    self.journal.contradiction = contradictions(bytes(raw), self.request['account'])
-                self.journal.save(name, bytes(raw))
-                record.update(retained_bytes=len(raw), closed_at=now())
+                    self.journal.contradiction = contradictions(body, self.request['account'])
+                screen(body, settings, 'ended_at' not in record, json_response=route != ACTIVITY)
+                retained = self.journal.save(name, body)
+                record['retained_bytes'] = len(retained)
         complete(time.monotonic() < deadline, 'response_deadline')
         self.remaining -= len(raw)
         record.update(complete=True, received_at=self.verify())
-        return bytes(raw)
+        return body, retained
 
     async def collect(self, settings, transport, ledger, orders, history):
         snapshot = ledger['state']['account_snapshot']
         observations = []
-        self.end = time.monotonic() + ATTEMPT_SECONDS
-        async with asyncio.timeout(ATTEMPT_SECONDS):
-            async with transport:
-                for route in ROUTES:
-                    async with asyncio.timeout(STREAM_SECONDS if route == ACTIVITY else ATTEMPT_SECONDS):
-                        body = await self.fetch(transport, settings, route)
-                    record = self.journal.records[-1]
-                    if route != ACTIVITY:
-                        check_observation(route, document(body), snapshot)
-                        observations.append(str(self.journal.directory.path / record['body']))
-                        continue
-                    directory = self.journal.directory
-                    original, _ = q.read_bytes(record['body'], q.RAW_BYTES, dir_fd=directory.fd,
-                                               expected_identity=self.journal.identities[record['body']])
-                    q.require(original == body, 'raw_readback', 'FAIL')
-                    parser = SSEParser()
-                    parser.feed(body, final=True)
-                    events = [event for event, _ in parser.frames]
-                    q.require(events == parse_sse(original), 'delivery_readback', 'FAIL')
-                    distinct = check_history(events, ledger, orders, history)
-                    capture = {
-                        'schema': 'g3-v2-activity-capture', 'version': 1,
-                        'account': ledger['account'], 'capture_id': ledger['capture_id'],
-                        'request': {k: record[k] for k in ('method', 'host', 'path', 'status', 'params', 'received_at')},
-                        'content_type': 'text/event-stream', 'stream_closed': True,
-                        'parse_errors': [], 'limit_or_error': None, 'termination': 'normal-finite',
-                        'raw_sha256': q.sha(body), 'raw_bytes': len(body), 'decoding_layer': 'HTTP identity entity',
-                        'sent_at': record['sent_at'], 'ended_at': record['ended_at'],
-                        'delivered_count': len(events), 'distinct_count': distinct,
-                        'observation_refs': observations, 'producer_refs': ledger['producer_refs'], 'events': events}
+        self.end = min(self.guard.deadline, time.monotonic() + ATTEMPT_SECONDS)
+        async with self.transport_scope(transport):
+            for route in ROUTES:
+                deadline = self.end
+                if route == ACTIVITY:
+                    deadline = min(deadline, time.monotonic() + STREAM_SECONDS)
+                async with asyncio.timeout(deadline - time.monotonic()):
+                    body, original = await self.fetch(transport, settings, route, deadline)
+                record = self.journal.records[-1]
+                if route != ACTIVITY:
+                    check_observation(route, document(body), snapshot)
+                    observations.append(str(self.journal.directory.path / record['body']))
+                    continue
+                check_event_notices(body)
+                parser = SSEParser()
+                parser.feed(body, final=True)
+                events = [event for event, _ in parser.frames]
+                q.require(events == parse_sse(original), 'delivery_readback', 'FAIL')
+                distinct = check_history(events, ledger, orders, history)
+                capture = {
+                    'schema': 'g3-v2-activity-capture', 'version': 1,
+                    'account': ledger['account'], 'capture_id': ledger['capture_id'],
+                    'request': {k: record[k] for k in ('method', 'host', 'path', 'status', 'params', 'received_at')},
+                    'content_type': 'text/event-stream', 'stream_closed': True,
+                    'parse_errors': [], 'limit_or_error': None, 'termination': 'normal-finite',
+                    'raw_sha256': q.sha(body), 'raw_bytes': len(body), 'decoding_layer': 'HTTP identity entity',
+                    'sent_at': record['sent_at'], 'ended_at': record['ended_at'],
+                    'delivered_count': len(events), 'distinct_count': distinct,
+                    'observation_refs': observations, 'producer_refs': ledger['producer_refs'], 'events': events}
         complete(len(self.journal.records) == len(ROUTES) and len(observations) == 4, 'incomplete_bracket')
         self.verify()
         envelope = encoded(capture)
@@ -587,6 +689,42 @@ def failure(exc):
     if isinstance(exc, (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, RecursionError)):
         return 'INCOMPLETE', 'invalid_evidence'
     return 'ERROR', 'acquisition_error'
+
+
+def failure_details(exc, cleanup):
+    pending, seen = [(exc, False)], {}
+    while pending:
+        error, causal = pending.pop()
+        previous = seen.get(id(error))
+        # Revisit a cause if another path reaches it as an independent failure.
+        if previous is not None and (causal or not previous[1]):
+            continue
+        seen[id(error)] = (error, causal)
+        group = isinstance(error, BaseExceptionGroup)
+        cause, context = error.__cause__, error.__context__
+        # Translation inside an exception handler often sets both links to the same error.
+        if cause is not None and cause is not context:
+            pending.append((cause, causal or not group))
+        if context is not None:
+            context_is_causal = (context is cause and not group) or isinstance(
+                error, (asyncio.CancelledError, KeyboardInterrupt))
+            pending.append((context, causal or context_is_causal))
+        if group:
+            pending.extend((member, causal) for member in reversed(error.exceptions))
+
+    failures = []
+    for error, causal in seen.values():
+        if isinstance(error, BaseExceptionGroup):
+            if isinstance(error, q.CleanupFailures):
+                cleanup.append('descriptor_cleanup_unconfirmed')
+            continue
+        item = failure(error)
+        if item[1] == 'receipt_cleanup_failed':
+            cleanup.append('receipt_cleanup_unconfirmed')
+        if causal and item == ('ERROR', 'acquisition_error') and not isinstance(error, q.QualificationError):
+            continue
+        failures.append(item)
+    return failures
 
 
 def run(argv, *, grant_fd=0, settings_loader=None, transport=None):
@@ -620,25 +758,26 @@ def run(argv, *, grant_fd=0, settings_loader=None, transport=None):
             output.check_retained_path('receipt.json', output.receipt_id, journal.identities, set(journal.identities))
             status, reason = 'CAPTURED', None
     except (Exception, asyncio.CancelledError, KeyboardInterrupt, BaseExceptionGroup) as exc:
-        status, reason = failure(exc)
-        cause = exc.__context__
-        while cause is not None and len(secondary) < 8:
-            secondary.append(failure(cause)[1])
-            cause = cause.__context__
-        if journal is not None and journal.contradiction:
-            if reason != journal.contradiction:
-                secondary.insert(0, reason)
-            status, reason = 'FAIL', journal.contradiction
+        failures = failure_details(exc, cleanup)
+        if journal is not None:
+            cleanup.extend(journal.cleanup)
+            if journal.contradiction:
+                failures.insert(0, ('FAIL', journal.contradiction))
+        status, reason = max(failures, key=lambda item: q.PRIORITY[item[0]])
+        secondary = list(dict.fromkeys(label for _, label in failures if label != reason))[:8]
         if receipt is not None:
             try:
                 output.revoke_after_close('receipt.json', output.receipt_id)
-            except (Exception, BaseExceptionGroup):
+            except (Exception, BaseExceptionGroup) as revoke:
                 cleanup.append('receipt_cleanup_unconfirmed')
+                secondary = list(dict.fromkeys(secondary + [
+                    label for _, label in failure_details(revoke, cleanup) if label != reason]))[:8]
         if journal is not None and output.fd is not None:
             try:
                 journal.save('failure.json', encoded({'status': status, 'reason': reason,
                              'request_sha256': argv[3], 'responses': journal.records,
-                             'outputs': output.transport_outputs, 'ended_at': now(), 'secondary': secondary}))
+                             'outputs': output.transport_outputs, 'ended_at': now(), 'secondary': secondary,
+                             'cleanup': list(dict.fromkeys(cleanup))}))
             except (Exception, q.CleanupFailures):
                 cleanup.append('failure_record_unavailable')
     finally:
@@ -650,7 +789,7 @@ def run(argv, *, grant_fd=0, settings_loader=None, transport=None):
     if cleanup and status == 'CAPTURED':
         status, reason = 'ERROR', 'cleanup'
     return {'schema': 'g3-v2-acquisition-outcome', 'version': 1, 'status': status,
-            'exit_code': EXITS[status], 'reason': reason, 'cleanup': cleanup, 'secondary': secondary,
+            'exit_code': EXITS[status], 'reason': reason, 'cleanup': list(dict.fromkeys(cleanup)), 'secondary': secondary,
             'request_sha256': getattr(guard, 'request_pin', None),
             'missing_evidence': [reason] if status == 'INCOMPLETE' else [],
             'receipt_sha256': receipt if status == 'CAPTURED' else None, 'g3_accepted': False}
