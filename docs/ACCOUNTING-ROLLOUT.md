@@ -11,6 +11,10 @@ Use this runbook to prepare and, after a separate owner decision, observe the ex
 
 Complete the [G3-v2 qualification procedure](ACTIVITY-FEED.md#qualify-a-replacement-g3-evidence-package) against the reviewed code. The accepted prospective amendment replaces only the original BTC capture dependency, including handoff tasks 1 and 2. Preserve the unresolved original case and all failed evidence. Keep the newly authenticated package, independently sealed expectations and mapping outside the repository. Missing or unsupported evidence blocks qualification; sanitized fixtures cannot replace it.
 
+Treat [package B acquisition](ACTIVITY-FEED.md#prepare-a-supervised-capture) as a separate operation. Verify the approved snapshot, recovery, complete history and supervisor before authorizing its five GETs. Keep the account quiescent. Require an independently verified typed comparison for the same backup state, including the full approved component selection. Confirm the insertion order and separate movement inventory. Measure resource needs for the approved ceilings, including SQLite, decoding, serialization and temporary storage, using disposable data first. The five-second supervision target and 15-second maximum gap still apply. Record the actual launch, process birth, enforced whole-call deadline, stdout outcome, exit, cleanup and reaping independently. Reject a timeout or missing supervisor record even when a package remains on disk. Preserve every failed attempt.
+
+The producer inventory supplies evidence for independent mapping and expectations. Require a separately approved replay and a fresh comparison under the existing eleven-GET limit. Neither acquisition nor a local test activates a reader or qualifies the 24-hour observation.
+
 Run the default preparation command with the exact operational ledger, account and mapping digest. The digest is SHA-256 of the reviewed mapping file bytes, including whitespace. Replace the descriptive values with your private inputs:
 
 ```sh

@@ -13,7 +13,69 @@ Joe accepted prospective G3-v2 evidence on November 8, 2026. This replaces only 
 
 Use the separate `backend.activity_qualification` command for G3-v2. The [engineering issue](https://github.com/JFusco/astral/issues/52) describes its scope. The old CLI below remains available for authenticated originals; its fixed BTC balances and counts do not apply to the replacement case.
 
-Before collecting inputs, qualify a **G3-v2 package acquisition/export method** under a separate reviewed scope. This consumer does not supply that producer. Complete history, required real-provider fee examples, raw capture provenance and independent expectations remain mandatory. Missing or unsupported evidence stops qualification; do not discard records or manufacture trades to fill gaps.
+Use the separate [package B producer](https://github.com/JFusco/astral/issues/54) to prepare inputs. It runs only on explicit invocation under a qualified supervisor. You need separate approval for the actual account, snapshot and five paper reads. Keep the optional collector off. Never place trades to obtain examples.
+
+### Prepare a supervised capture
+
+First verify the complete history and recovery evidence independently. If you cannot establish inception coverage, original insertion order or required real fee examples, stop. Keep the production ledger and raw typed recovery records separate. Supply an isolated, sealed SQLite backup from an approved recovery procedure. Include committed WAL data in the backup, verify an independent restore, and seal only the destination. Never pass a working ledger. The exporter checks the file digest and reads the approved bytes into a query-only memory database. It rejects a WAL-mode image or any sibling files.
+
+Use a private parent for each input set and a separate private output parent. Keep the snapshot alone. Use canonical absolute paths, 0700 directories, 0600 single-link files and a new output directory outside the repository and every input directory. Never put credentials in the request, supporting documents or arguments.
+
+The supervisor launches the module with these arguments in this exact order.
+
+```text
+python -m backend.activity_acquisition --request-file REQUEST --request-sha256 DIGEST --snapshot IMAGE --output-dir NEW_DIRECTORY
+```
+
+Bind the actual Python executable. Set `PYTHON_DOTENV_DISABLED=1` for the supervised child. The command requires python-dotenv 1.2.4 and reads settings from the process only. Never change a broker flag to clear a denial. Keep the approved lowercase SHA-256 of the request bytes outside the request. The control document must fit within 1 MiB. Reject duplicate keys, extra fields and nonfinite values. Use RFC 3339 timestamps with explicit offsets.
+
+| Request field | Required value |
+| --- | --- |
+| `schema`, `version` | `g3-v2-acquisition-request`, integer `1` |
+| `attempt`, `account`, `ledger_id` | Fresh canonical UUID for the capture, canonical paper account UUID and exact ledger identity |
+| `invocation` | `executable`, `module` equal to `backend.activity_acquisition`, and ordered `arguments` excluding only the digest flag and value |
+| `source`, `environment` | Complete `activity_rollout.source_identity()` and `activity_qualification.environment()` values for the delivered revision |
+| `controls` | Every field in `activity_qualification.CONTROLS` explicitly false. Effective settings must agree and identify configured paper mode. |
+| `inputs` | Exactly `snapshot`, `recovery`, `history`, `recovery_basis`, `history_basis`, `supervisor_basis`. Bind each with `path`, `sha256` and positive integer `bytes`. |
+| `credential_mechanism` | `Settings.from_env:process-only` |
+| `network` | `method` GET, `host` https://paper-api.alpaca.markets, `max_gets` 5 and the exact `routes` array below |
+| `since`, `until` | Lower bound strictly before creation. Upper bound covers the closing balance and falls within independently verified history. |
+| `limits` | Positive integers. Set `snapshot_bytes` up to 256 MiB and aggregate `input_bytes` including the request up to 384 MiB. Set `decoded_bytes` and `export_bytes` up to 32 MiB each, `response_bytes` up to 8 MiB, `total_response_bytes` up to 32 MiB and `whole_seconds` up to 3,720. |
+| `start_window` | Inclusive `not_before`, exclusive `before`. Maximum span of 3,720 seconds. Allow enough time for all dispatches. |
+| `approval` | `operator`, `approved_at`, `accepted` set to true. Obtain approval before launch. |
+| `supervision` | `qualified` set to true, `parent_pid`, `parent_started_at`, `parent_identity_sha256`, `invocation_sha256`, `method_sha256` and `stop_procedure`. Bind the actual qualified parent and its approved launch. |
+
+Prepare two private attestation documents, each at most 1 MiB. Keep each supporting basis file within 32 MiB. Hash the exact file bytes.
+
+- For `recovery`, supply `schema` equal to `g3-v2-recovery-v1`, `account`, `ledger_id`, `snapshot_sha256`, `captured_at`, `restored_at`, `verifier`, `attempt`, `source_sha256` from `activity_projection.digest(source)`, `method_sha256` for the backup procedure, `wal_included` and `restore_verified` both true, `raw_inventory_sha256` of `recovery_basis`, `row_order_sha256`, `integrity_verified` and `typed_comparison_verified` both true, and matching `original` and `restored` component maps. Include all components from the [raw execution comparison](ACCOUNTING-ROLLOUT.md#freeze-the-execution-comparison-before-a-run) using lowercase table names. Each named component records ordered `columns`, integer `rows` and `sha256`. Independently verify the original order before using rowid order. The order digest uses `activity_projection.digest` over an object mapping orders, fills, activities and observations to their ordered primary key arrays. Do not sort those arrays.
+- For `history`, supply `schema` equal to `g3-v2-history-v1`, `account`, `snapshot_sha256`, `created_at`, `covered_since`, `covered_until`, `verified_at`, `endpoint_available`, `zero_origin` and `complete` all true, `evidence_sha256` of `history_basis`, and `movement_refs_sha256`. Compute the latter with `activity_projection.digest` over the sorted distinct provider reference IDs from independent evidence. Require coverage of the full requested interval, inception funding and every movement. The returned stream cannot supply its own expected membership.
+
+Pin the qualified method record in `supervisor_basis` with `method_sha256`. Verify operator authority, parent birth identity, invocation and containment independently. Bind approval to the exact request digest. The direct parent supplies one ASCII line on a dedicated standard-input pipe. Send `activity_projection.digest(launch)` followed by LF. The launch object contains `request_sha256`, the complete `supervision` object, integer `child_pid` and `child_identity_sha256`. Both process pins use SHA-256 of the trimmed bytes from `/bin/ps -ww -p PID -o lstart= -o comm=` under `LC_ALL=C` and `TZ=UTC`. Supply the line before admission and keep the writer open without further data until exit. Missing, closed or changed supervision blocks progress. The pipe and digest establish continuity with the declared launcher. They cannot authenticate the operator or prove process containment.
+
+### Check the five reads
+
+Use only the following GET sequence. Stop on the first failure. Never redirect, retry, paginate or switch hosts.
+
+1. `/v2/account`
+2. `/v2/positions`
+3. `/v2beta1/events/activities` with only the approved `since` and `until`
+4. `/v2/positions`
+5. `/v2/account`
+
+Both observations must match the approved account, cash and holdings. Stable observations cannot prove an atomic snapshot. Require HTTP/1.1 status 200, identity content coding and a verified length or complete chunked transfer. Keep the raw entity bytes, including comments, original line endings and duplicate deliveries. Reject ambiguous EOF, conflicting revisions, unsupported movements and gaps. The [provider reference](https://docs.alpaca.markets/us/reference/subscribetoactivitiessse) describes finite delivery. It cannot establish retention for your account. Apply the existing 60-second acquisition, 30-second stream and 8-second idle limits. Keep the 64 KiB frame, 10,000 event and 32 MiB decoded selection limits.
+
+### Hand off the package
+
+Require a clean supervised exit, a matching inventory and an independently verified termination record. Treat any interrupted attempt as incomplete, even if a receipt exists. Never resume or overwrite it. Preserve the directory and obtain fresh approval with a new attempt and destination.
+
+| Producer output | Consumer input role |
+| --- | --- |
+| `ledger-selected-readonly.json` | `ledger` |
+| `activity-sse.json` | `capture` |
+| `response-3.raw` | `raw` |
+| Four account and position responses, dispatch records, request, recovery and history documents, basis files, supervisor evidence and producer `receipt.json` | Separate `support` entries with exact paths, byte counts and SHA-256 digests |
+
+Keep the snapshot as independent recovery evidence. Only hand off the selected export. Independently retain the request digest and the digest emitted by the successfully reaped producer. Before approving the consumer request, use `activity_export.reconcile_handoff` to compare its proposed input list against both pinned records. Pass independently verified completion evidence as the separate argument `completion`. Include `request_sha256`, `receipt_sha256`, `launch_sha256` (the launch digest), `exit_code` 0, `status` equal to `CAPTURED`, empty `cleanup` array and `within_deadline`, `reaped`, `uninterrupted` all true. Verify these against the private supervisor record. Never infer them from a local receipt. Recompute all hashes from actual files. A fresh set of matching local hashes alone cannot replace these independent pins. The producer inventory excludes itself. Match its digest to the terminal outcome. Exit 0 and `CAPTURED` identify a candidate for independent evaluation. Exit 1 means mismatch, 2 rejection, 3 incomplete evidence and 4 an internal error. Check the sanitized reason, cleanup status and any private `failure.json`. A partial body or suppressed credential echo cannot qualify. No producer result establishes a fee association, authorizes replay, grants G3 acceptance or changes trading controls.
 
 The supported envelope is a USD paper account with evidenced zero cash/assets at inception. Include complete history through the closing snapshot. Supported movements are TRD, quantity-zero USD JNLC, and reviewed asset-debit, included-USD or standalone-USD fees. Every trade needs a non-standalone fee association. Legacy activity overlap, corrections, nonzero openings and unsupported economics are incomplete. Broader projection behavior needs a separate owner scope decision.
 
