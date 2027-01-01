@@ -283,7 +283,8 @@ proceed alongside swing acceptance. This narrow exception to the October
 deferrals leaves connected intraday work and swing acceptance unchanged.
 After P01–P05 merged, the owner approved the offline P06 and P07 work in
 parallel. The owner subsequently approved the offline P08 combined
-statement. P09–P16 describe later work and require a separate decision.
+statement, then approved P09 Reporting and P10 market inputs in parallel.
+P11–P16 describe later work and require a separate decision.
 
 Use invented records and controlled business clocks through P14. The only
 performance exceptions in this plan are P09 and P14 measurements on fixed local
@@ -338,6 +339,79 @@ Replace estimates by identity and retain any remaining estimate labels.
 Never subtract spread or slippage already in fills. Missing basis, stale marks
 or unbounded fees withhold affected amounts. Open gains can change. Keep paper
 results separate from real cash and exclude deposits from earnings.
+
+### Inspect a statement at different cutoffs
+
+The offline [Reporting reader](../backend/engines/reporting/statement.py)
+reads Accounting and Health at each cutoff. It uses the same receipts and
+checks the monitor scope before Health removes private identifiers.
+Accounting owns the amounts. Reporting never adds or subtracts money.
+
+From the repository root, write the [invented example](../backend/engines/reporting/example.py)
+to a new file outside the checkout. Open the file in a browser.
+
+```sh
+report_dir=$(mktemp -d)
+.venv/bin/python -m backend.engines.reporting.example > "$report_dir/statement.html"
+printf '%s\n' "$report_dir/statement.html"
+```
+
+The file needs no server or network. Select a revision with the mouse or
+use Tab and the arrow keys. The service day is February 29, 2024. The
+following UTC cutoffs fall on March 1.
+
+| Cutoff | What changed | Result after costs |
+| --- | --- | ---: |
+| 00:00:00 | Fee and usage estimates | $11.10 |
+| 00:00:10 | Posted trading fee | $11.00 |
+| 00:00:20 | Posted overage | $10.85 |
+| 00:01:00 | Health lost its heartbeat. The dated costs and mark still hold. | $10.85 |
+| 00:02:00 | The heartbeat returned. The mark expired. | Unknown |
+| 00:02:10 | A later observation from the same service day arrived. The open gain fell to $3. | $7.85 |
+
+Each view preserves the amounts known at its cutoff. When the mark
+expires, the $8 realized gain and the charges remain visible. The new
+mark is already 131 seconds old when it arrives. A confirmed cost does
+not turn an open gain into cash.
+
+To replay the same day one update at a time, pass `--replay`. Send these
+five JSON lines on standard input in order. End the input after any line.
+Each output line contains the complete HTML so far as a JSON string.
+
+```jsonl
+[10, "fee_cents", 150]
+[20, "usage_cents", 65]
+[60, "clock", null]
+[120, "heartbeat", true]
+[130, "mark_cents", 10050]
+```
+
+The first number gives seconds after midnight. Only the amounts and
+heartbeat flag can vary. Use invented integer cents up to 1,000,000.
+Prices must be positive. Costs can be zero. Set the heartbeat flag to
+false to keep Health unknown. A missing or rejected update cannot
+advance the displayed cutoff.
+
+To check the local display target without starting any services, run
+this command from the root with Chrome installed.
+
+```sh
+node_modules/.bin/playwright test --config frontend/tests/browser reporting.spec.ts --workers=1 --retries=0 --repeat-each=5
+```
+
+Each pass measures four sessions of five updates. In a fresh page in an
+open browser, a monotonic timer starts before Python launches for the
+first update. Later updates use that process. Every sample includes the
+receipt, both readers, HTML generation, transfer to Chrome, visible
+amount, cutoff and Health checks, and two animation frames. The frames
+allow a paint opportunity. The test keeps all 20 timings and checks their
+nearest-rank p95 against one second. It logs time to receive the HTML
+separately. Starting a new process per receipt missed the target in one
+of the first five trials.
+
+The measurement excludes browser launch, provider delay, order execution
+and physical screen refresh. It cannot establish live feed latency or
+capacity under market load.
 
 ### Limits on migration
 
