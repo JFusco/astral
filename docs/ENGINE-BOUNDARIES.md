@@ -86,6 +86,39 @@ paper orders or access to historical data.
 turns receipts into [observations](HEALTH-ENGINE.md#offline-receipt-health)
 without publishing charge amounts or account details.
 
+### Replay a market slot
+
+The P10 [Research adapter](../backend/engines/research/market_inputs.py)
+uses the P05 market preflight and the P02 Scanner. Use invented records
+only. It has no archive client and grants no trading permission.
+
+1. Register three instruments from one dataset, source, feed and venue.
+   Use the New York session date in ISO format. The shared input span must
+   cover every five-minute interval, including the first historical bar.
+2. For a slot ending at T, set the inclusive archive input end and decision
+   to one microsecond before T + 5 seconds. This fixture seals the whole
+   collection then. Keep original event, receipt and usable times inside
+   it. Scanner decides from T + 5 seconds up to but excluding T + 7 seconds.
+   The outcome starts at or after that decision.
+3. Call `replay_slot` with the market inventory and a separate, later
+   evaluation cutoff. Preflight checks all three cases, including outcome
+   coverage and rights, before the first payload read. The reader receives
+   only selected input manifests. Keep headlines in a separate inventory.
+4. Return a `Window` for each requested manifest or `None` for a gap.
+   Echo the manifest and common calendar, universe and clock. Include
+   instrument status, raw five-minute bars, linked corrections, metadata
+   and bid and ask prices in USD with sizes in shares. Keep original
+   records for replay. The invented manifest identifies a revision but
+   cannot authenticate its contents.
+5. Pass each result as `previous` for the next slot, including a wait.
+   Check Research issues for archive gaps. A missing input supplies no
+   calendar to Scanner. The resulting wait replaces any overlapping list.
+   Scanner owns the watchlist version, ranking, exclusions and expiry.
+   Reject an invalid schedule or changed series and stop that replay.
+
+Run `.venv/bin/python -m pytest -q tests/test_market_inputs.py` to check
+admission, late corrections, gaps, recovery and headline independence.
+
 ### Records and corrections
 
 Each producer publishes a typed, versioned result. Readers reject unknown
