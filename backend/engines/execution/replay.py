@@ -84,6 +84,14 @@ class ExecutionReplay:
         require(utc(at) and (not self._last or self._last <= at), 'Invalid or decreasing cutoff')
         self._last = at
 
+    def _observe_account(self, order, account, at):
+        try:
+            with localcontext(Context(prec=80)):
+                observed_at = risk.account_observation_time(order.reserved, account, at)
+        except _BAD:
+            return
+        order.last_observed = max(order.last_observed, observed_at)
+
     def _record(self, order, reason, match=None, frame=None):
         update = Update(order.reserved, self._last, order.phase, reason, order.remaining, match,
                         order.deliveries, order.confirmed, frame, order.terminal)
@@ -145,18 +153,20 @@ class ExecutionReplay:
         order = self._orders[identifier]
         market = frame.request.market
         self._advance(market.at)
+        # After terminal acknowledgment, account evidence enters through reconciliation.
+        if order.terminal is None:
+            self._observe_account(order, getattr(frame, 'account', None), market.at)
         allowed = ('reserved',) if dispatch else ('working', 'cancel_pending')
         require(order.phase in allowed and not order.stopped and (dispatch or order.dispatched_at),
                 'Order cannot execute in this state')
         with localcontext(Context(prec=80)):
             try:
-                revalidate(order, frame)
+                revalidate(order, frame, self._risk)
                 if order.reserved.side == 'buy':
                     require(len(self.reservations) == 1, 'Other unsettled order')
                     self._exposure(frame.account, market.at, pending=market.scope.symbol)
                 self._observe(market.quote)
                 order.last_clock = market.clock.event_at
-                order.last_observed = frame.account.observed_at
                 if dispatch:
                     order.dispatched_at = market.at
                     order.last_quote = market.quote.event_at
@@ -230,9 +240,13 @@ class ExecutionReplay:
         """Keep the whole claim until the venue, Accounting and inventory agree."""
         order = self._orders[identifier]
         self._advance(at)
-        require(order.phase == 'terminal' and len(order.delivered) == len(order.matches),
-                'Awaiting terminal status or outstanding confirmations')
+        self._observe_account(order, account, at)
+        require(order.phase == 'terminal', 'Awaiting terminal status or outstanding confirmations')
         with localcontext(Context(prec=80)):
+            risk.settlement_readback(order.reserved, order.terminal, account, at)
+            require(account.observed_at >= order.last_observed, 'Settlement observation regressed')
+            require(len(order.delivered) == len(order.matches),
+                    'Awaiting terminal status or outstanding confirmations')
             confirmed = order.confirmed
             # A closing delta cannot start Strategy's cooldown until reconciliation.
             if order.reserved.side == 'sell':

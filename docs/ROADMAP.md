@@ -367,7 +367,7 @@ recovery, connection to a broker, or authority to place orders.
 
 1. Pass a [Frame](../backend/engines/execution/checks.py), its Strategy
    decision and the proposed shares to `reserve`. Risk is the sole source
-   of reservations. Use explicit UTC cutoffs in observation order. Supply
+   of reservations. Use explicit UTC cutoffs in knowledge order. Supply
    the complete account and working orders, the latest Research and
    Scanner evidence and all confirmed Strategy history for that symbol.
 2. Call `dispatch` with the reservation ID and current frame. No fill
@@ -379,10 +379,16 @@ recovery, connection to a broker, or authority to place orders.
    quote, session, ownership, pending orders and server limits. Entries
    require the same current list version and a fresh qualifying plan.
    Keep the original stop, target and limit. For a partially filled buy,
-   use an isolated position and unchanged funding assumptions. Verify
-   its cost and cash debit before replaying the full reservation once.
-   Changed equity, an unexplained mark or a missing position ends the
-   entry. Keep these cancellations distinct from observed nonfills.
+   verify its position, cash debit and marked equity before replaying
+   the full reservation once. Restore the proved purchase's effect on
+   equity only for reproducing the funding terms. Use current equity
+   for the server vetoes and exposure caps. Unexplained funding,
+   equity or inventory changes end the entry as cancellations.
+   A mark change in another holding also ends the entry if it changes
+   funding equity, even when market value and equity move consistently.
+   A buy in a symbol with manual shares stops at the next checkpoint
+   after a partial fill because replay cannot isolate the purchase from
+   the manual lot.
    Exits retain their original intent after list removal or an entry halt.
 4. Only a quote observed strictly after dispatch can match. A buy needs
    an ask at or below the original bid limit. A sale needs a bid at or
@@ -402,7 +408,8 @@ recovery, connection to a broker, or authority to place orders.
    a synthetic USD charge. An unknown exit fee stays unknown.
 6. `reconcile` requires all confirmations, agreement with Accounting and a
    fresh post-terminal account observation with matching inventory and
-   no working order in the name. Only then can Risk release its claim.
+   no working order in the name. An older observation cannot supersede a
+   newer valid readback. Only then can Risk release its claim.
    An inventory reconciliation permits protective exits even if cash
    lags. Risk caps new buying power using settled cash changes from
    Accounting. Unknown sale proceeds add no buying power.

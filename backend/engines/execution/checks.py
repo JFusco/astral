@@ -57,7 +57,7 @@ def _lots(account):
     return {h.symbol: (h.quantity, h.intraday, h.cost_basis) for h in account.holdings}
 
 
-def _entry(order, frame, external, bid):
+def _entry(order, frame, external, bid, book):
     reserved, original = order.reserved, order.initial
     plan = reserved.proposal.plan
     req = frame.request
@@ -67,36 +67,38 @@ def _entry(order, frame, external, bid):
     # cash debit and a lower mark, or an unrelated holding disappearing.
     require(exact(external.cash, zero=True) and exact(external.equity)
             and _residual(external) == _residual(original.account), 'Inconsistent equity or cash')
+    equity_adjustment = risk.ZERO
     if order.matches:
-        # Restore only proved charges. Simulate the entire original reservation
-        # once, retaining current equity, loss marks, halts and external orders.
+        # Isolate the proved purchase. Only planner reproduction uses the
+        # equity adjustment. The server and exposure caps use current equity.
         ours = next(h for h in external.holdings if h.symbol == req.market.scope.symbol)
         debit = sum(m.quantity * m.price + m.fee for m in order.matches)
         require(ours.quantity == ours.intraday and ours.cost_basis == ours.quantity * reserved.limit
-                and ours.market_value <= ours.cost_basis
                 and external.cash + debit == original.account.cash,
                 'Unreconciled partial purchase')
+        equity_adjustment = debit - ours.market_value
         external = replace(external, holdings=tuple(h for h in external.holdings if h is not ours),
                            cash=external.cash + debit)
     require(external.cash == original.account.cash and _lots(external) == _lots(original.account),
             'Funding or inventory changed during entry')
+    external = replace(external, cash=book.spendable_cash(external.cash))
     clean = replace(req, fills=original.request.fills, pending_order=False)
     candidate = intraday.decide(clean)
     require(candidate.action == 'buy_candidate', candidate.reason)
     require(candidate.plan.watchlist == plan.watchlist, 'Watchlist version changed')
-    result = shadow.ReservationBook().assess(
-        clean, candidate, cutoff=req.market.at, account=external, quantity=reserved.quantity,
-        ceiling=frame.ceiling, plans=frame.plans)
+    result = shadow.recheck_entry(
+        clean, candidate, account=external, quantity=reserved.quantity,
+        ceiling=frame.ceiling, plans=frame.plans, equity_adjustment=equity_adjustment)
     require(result.reservation is not None, result.reason)
     bound = result.reservation.bound
     require(bound.ceiling == reserved.bound.ceiling and bound.plan == reserved.bound.plan
             and bound.upper_cents == reserved.bound.upper_cents, 'Changed cost registration')
     # A lower ask cannot shrink cash or exposure reserved for the resting limit.
     risk.entry_bound(original.request, reserved.proposal, external, reserved.quantity,
-                     reserved.notional, reserved.bound)
+                     reserved.notional, reserved.bound, equity_adjustment=equity_adjustment)
 
 
-def revalidate(order, frame):
+def revalidate(order, frame, book):
     """Check current facts independently. Never replace the retained plan or limit."""
     reserved, original = order.reserved, order.initial
     proposal, req, account = reserved.proposal, frame.request, frame.account
@@ -125,6 +127,6 @@ def revalidate(order, frame):
     require(held == expected, 'Venue inventory differs from matches')
     external = _external(account, order, ask)
     if buying:
-        _entry(order, frame, external, bid)
+        _entry(order, frame, external, bid, book)
     else:
         shadow.check_exit(reserved, external, market, order.remaining)

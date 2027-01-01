@@ -162,10 +162,18 @@ def readback(account, cutoff, quantity, ask, *, buying):
     return _exposure(account, account.scope.symbol, ask, buying=buying)
 
 
-def _reproduce(request, decision, account, quantity, notional):
+def account_observation_time(reserved, account, cutoff):
+    """Validate an account for observation ordering without market evidence."""
+    require(type(account) is Account and account.scope == reserved.proposal.scope
+            and account.connected is True, 'Missing related connected account readback')
+    readback(account, cutoff, reserved.quantity, None, buying=False)
+    return account.observed_at
+
+
+def _reproduce(request, decision, account, quantity, notional, equity_adjustment):
     plan = decision.plan
     scope, market, terms = account.scope, request.market, request.terms
-    require(terms.equity == account.equity and terms.cash_cap <= account.cash
+    require(terms.equity == account.equity + equity_adjustment and terms.cash_cap <= account.cash
             and terms.minimum == account.minimum and exact(account.fee_bps, zero=True)
             and terms.fee_bps == account.fee_bps, 'Funding, minimum or fee changed')
     # Rerun the frozen calculator using the original input representations.
@@ -206,11 +214,11 @@ def current_cost(decision, ceiling, plans):
     return bound
 
 
-def entry_bound(request, decision, account, quantity, notional, bound):
+def entry_bound(request, decision, account, quantity, notional, bound, *, equity_adjustment=ZERO):
     """Add conservative checks to the unchanged server vetoes for entries only."""
     require(all(exact(v) for v in (account.equity, account.highwater, account.day_equity))
             and exact(account.cash, zero=True), 'Missing capital or loss marks')
-    reward, loss = _reproduce(request, decision, account, quantity, notional)
+    reward, loss = _reproduce(request, decision, account, quantity, notional, equity_adjustment)
     cost = Decimal(bound.upper_cents) / 100
     budget = account.equity * Decimal('0.001')
     require(reward - cost >= loss + cost and reward - cost > 0 and loss + cost <= budget,
@@ -245,9 +253,9 @@ class Terminal:
     quantity: Decimal
 
 
-def verify_settlement(reserved, terminal, deliveries, account, cutoff):
-    """Require independent inventory and a P04 replay of this order from its opening."""
-    from backend.engines.accounting import trades
+def settlement_readback(reserved, terminal, account, cutoff):
+    """Validate the venue observation before comparing it with Accounting."""
+    from backend.inventory import canonical_symbol
 
     decision = reserved.proposal
     scope = decision.scope
@@ -260,7 +268,19 @@ def verify_settlement(reserved, terminal, deliveries, account, cutoff):
             and utc(account.observed_at) and account.observed_at >= terminal.at
             and cutoff - account.observed_at <= timedelta(seconds=15),
             'Need a current post-terminal readback')
-    held = readback(account, cutoff, reserved.quantity, None, buying=False)
+    readback(account, cutoff, reserved.quantity, None, buying=False)
+    holdings = tuple(h for h in account.holdings if canonical_symbol(h.symbol) == scope.symbol)
+    require(len(holdings) <= 1, 'Ambiguous settlement holdings')
+    return holdings[0].intraday if holdings else ZERO
+
+
+def verify_settlement(reserved, terminal, deliveries, account, cutoff):
+    """Require independent inventory and a P04 replay of this order from its opening."""
+    from backend.engines.accounting import trades
+
+    decision = reserved.proposal
+    scope = decision.scope
+    held = settlement_readback(reserved, terminal, account, cutoff)
     require(type(deliveries) is tuple
             and all(type(d) is trades.Delivery and d.event.scope == scope
                     and decision.at < d.event.at <= terminal.at and d.event.known_at <= cutoff

@@ -46,8 +46,11 @@ def seen(frame, at, *, order=None, bid='99.98', ask='99.99', bids='5', asks='5',
         account = replace(account, working=(own,))
         if units and order.side == 'buy':
             spent = units * order.limit
-            holding = Holding(market.scope.symbol, units, spent, spent, D(ask), units)
-            account = replace(account, holdings=account.holdings + (holding,), cash=account.cash - spent)
+            debit = spent + spent * account.fee_bps / 10000
+            value = units * D(ask)
+            holding = Holding(market.scope.symbol, units, value, spent, D(ask), units)
+            account = replace(account, holdings=account.holdings + (holding,),
+                              cash=account.cash - debit, equity=account.equity - debit + value)
         if units and order.side == 'sell':
             left = POSITION.quantity - units
             account = replace(account, holdings=(replace(POSITION, quantity=left, intraday=left),))
@@ -228,13 +231,15 @@ def test_cancel_in_flight_can_race_a_fill_but_no_timeout_or_receipt_alone_releas
 
 
 def test_removed_halted_exit_with_unknown_fee_survives_partials_and_cools_down_from_reconciliation():
-    book, order = sent(SELL, '0.3')
+    opening_cash = D(120)
+    frame = replace(SELL, account=replace(SELL.account, cash=opening_cash))
+    book, order = sent(frame, '0.3')
     key = order.identifier
     assert order.limit == D('97.91')
-    first = book.match(key, seen(SELL, EXIT_AT+2*S, order=order, bid='98', ask='98.01',
+    first = book.match(key, seen(frame, EXIT_AT+2*S, order=order, bid='98', ask='98.01',
                                  bids='0.1019', asks=0))
     assert first.match.quantity == D('0.101') and first.remaining == D('0.199')
-    final = book.match(key, seen(SELL, EXIT_AT+3*S, order=order, bid='97.91', ask='97.92',
+    final = book.match(key, seen(frame, EXIT_AT+3*S, order=order, bid='97.91', ask='97.92',
                                  matched='0.101'))
     assert final.match.quantity == D('0.199') and final.remaining == 0
     at = EXIT_AT+4*S
@@ -246,17 +251,80 @@ def test_removed_halted_exit_with_unknown_fee_survives_partials_and_cools_down_f
     assert book.reservations == (order,)
     book.acknowledge(Terminal(key, 'filled', at+2*S, order.quantity))
     closed = at+4*S
-    readback = replace(SELL.account, observed_at=closed, known_at=closed, holdings=())
+    cash = opening_cash + order.quantity * order.limit - D('0.01')
+    readback = replace(frame.account, observed_at=closed, known_at=closed, holdings=(), cash=cash)
+    alias = replace(POSITION, symbol='SPY/')
+    for holdings, reason in [
+        ((alias,), 'Unreconciled fills or inventory'),
+        ((replace(POSITION, intraday=D(0)), alias), 'Ambiguous settlement holdings'),
+    ]:
+        conflicting = replace(readback, observed_at=closed-S, known_at=closed-S, holdings=holdings)
+        with pytest.raises(ValueError, match=reason):
+            book.reconcile(key, account=conflicting, at=closed-S)
+        assert book.reservations == (order,)
     settled = book.reconcile(key, account=readback, at=closed)
     fills = SELL.request.fills + settled.confirmed
     assert position(SCOPE, fills, closed).flat_at == closed
     assert not book.reservations
-    for elapsed, admitted in [(299, False), (300, True)]:
-        when = closed + elapsed*S
-        market = observed(window(later=True), when)
-        req = replace(BUY.request, market=market, fills=fills)
-        entry = replace(BUY, request=req, account=replace(ENTRY, observed_at=when, known_at=when))
-        assert bool(book.reserve(entry, decide(req), D(1)).reservation) == admitted
+    terms = replace(BUY.request.terms, cash_cap=opening_cash)
+    entry = replace(BUY, request=replace(BUY.request, market=window(later=True), fills=fills, terms=terms),
+                    account=replace(ENTRY, cash=cash))
+    early = seen(entry, closed+299*S)
+    assert not book.reserve(early, decide(early.request), D(1)).reservation
+    when = closed+300*S
+    current = seen(entry, when, bid='99.98', ask='99.99')
+    funded_by_sale = replace(current.request, terms=replace(terms, cash_cap=D(145)))
+    denied = book.reserve(replace(current, request=funded_by_sale), decide(funded_by_sale), D('1.3'))
+    assert not denied.reservation and denied.reason == 'Insufficient unreserved cash'
+    _, buy = reserve(current, '1', book)
+    assert book.dispatch(buy.identifier, seen(entry, when+S)).phase == 'working'
+    crossing = seen(entry, when+2*S, order=buy, bid='99.97', ask='99.98')
+    assert book.match(buy.identifier, crossing).phase == 'matched'
+
+
+def test_buy_on_lagging_sale_cash_preserves_reconciled_funds_for_the_next_buy():
+    opening_cash = D(120)
+    sale = replace(SELL, account=replace(SELL.account, cash=opening_cash, fee_bps=D(2)))
+    book, order = sent(sale, '0.3')
+    sale_match = book.match(order.identifier, seen(sale, EXIT_AT+2*S, order=order,
+                                                  bid='98', ask='98.01'))
+    assert sale_match.phase == 'matched', sale_match.reason
+    sale_fill = sale_match.match
+    at = EXIT_AT+3*S
+    book.confirm(order.identifier, sale_fill.identifier, at=at)
+    book.acknowledge(Terminal(order.identifier, 'filled', at, order.quantity))
+    lagging = replace(sale.account, observed_at=at, known_at=at, holdings=())
+    settled = book.reconcile(order.identifier, account=lagging, at=at)
+    fills = sale.request.fills + settled.confirmed
+    proceeds = sale_fill.quantity * sale_fill.price - sale_fill.fee
+
+    market = second_instrument()
+    terms = replace(BUY.request.terms, cash_cap=opening_cash)
+    ceiling = replace(CEILING, scope=replace(CEILING.scope, book=market.scope))
+    other = Frame(replace(BUY.request, market=market, terms=terms),
+                  replace(ENTRY, scope=market.scope, cash=opening_cash), ceiling, (FREE,))
+    _, buy = reserve(seen(other, at+S, bid='99.99', ask='100'), '1', book)
+    assert book.dispatch(buy.identifier, seen(other, at+2*S)).phase == 'working'
+    buy_match = book.match(buy.identifier, seen(other, at+3*S, order=buy))
+    assert buy_match.phase == 'matched', buy_match.reason
+    buy_fill = buy_match.match
+    paid = buy_fill.quantity * buy_fill.price + buy_fill.fee
+    book.confirm(buy.identifier, buy_fill.identifier, at=at+4*S)
+    book.acknowledge(Terminal(buy.identifier, 'filled', at+4*S, buy.quantity))
+    holding = Holding(market.scope.symbol, D(1), buy.limit, buy.limit, D('100'), D(1))
+    lagging = replace(other.account, observed_at=at+4*S, known_at=at+4*S,
+                      cash=opening_cash-paid, holdings=(holding,))
+    book.reconcile(buy.identifier, account=lagging, at=at+4*S)
+
+    cash = opening_cash + proceeds - paid
+    req = replace(BUY.request, market=window(later=True), fills=fills,
+                  terms=replace(terms, cash_cap=D(45)))
+    entry = replace(BUY, request=req, account=replace(ENTRY, cash=cash, holdings=(holding,)))
+    current = seen(entry, at+300*S)
+    excess = replace(current, account=replace(current.account, cash=cash+D('0.01')))
+    denied = book.reserve(excess, decide(excess.request), D('0.4'))
+    assert not denied.reservation and denied.reason == 'Cash exceeds reconciled funds'
+    reserve(current, '0.4', book)
 
 
 @pytest.mark.parametrize('stage', ['dispatch', 'match'])
@@ -303,17 +371,35 @@ def test_exit_gap_never_fills_through_limit_and_retry_requires_a_new_observation
     assert new.identifier != key and new.limit < order.limit
 
 
-def test_exact_fee_is_recorded_once_and_changes_cash_without_recharging_the_spread():
+@pytest.mark.parametrize('loss_breaker', [False, True], ids=['completes', 'day-loss'])
+def test_fee_bearing_partial_uses_current_equity_and_records_each_fee_once(loss_breaker):
     terms = replace(BUY.request.terms, fee_bps=D(2))
+    day_equity = D('303030.30') if loss_breaker else CAPITAL
     frame = replace(BUY, request=replace(request('1.00'), terms=terms),
-                    account=replace(ENTRY, fee_bps=D(2)))
-    book, order = sent(frame, '1')
-    receipt = book.match(order.identifier, seen(frame, NOW+2*S, order=order))
-    final = book.confirm(order.identifier, receipt.match.identifier, at=NOW+3*S)
-    result = statement(trades.Opening(D(0), None), final.deliveries * 2, NOW+3*S)
-    assert result.fees.additional_cost_usd == D('0.019998')
-    assert result.cash_change_usd == D('-100.009998')
-    assert result.open_quantity == 1 and result.open_basis_usd == D('99.99')
+                    account=replace(ENTRY, fee_bps=D(2), day_equity=day_equity))
+    book, order = sent(frame, '2')
+    key = order.identifier
+    receipt = book.match(key, seen(frame, NOW+2*S, order=order, asks='1'))
+    assert receipt.match and receipt.match.quantity == receipt.remaining == 1, receipt.reason
+    first = book.confirm(key, receipt.match.identifier, at=NOW+3*S)
+    outside = seen(frame, NOW+3*S, order=order, matched='1', confirmed=first.confirmed,
+                   bid='99.99', ask='100')
+    waiting = book.match(key, outside)
+    assert not waiting.match and waiting.remaining == 1
+    if loss_breaker:
+        assert waiting.phase == 'cancel_pending'
+        assert waiting.reason == '1% UTC-day equity loss circuit breaker'
+        return
+    assert waiting.phase == 'working' and waiting.reason == 'Outside limit'
+    crossing = seen(frame, NOW+4*S, order=order, matched='1', confirmed=first.confirmed,
+                    bid='99.96', ask='99.97', asks='2')
+    filled = book.match(key, crossing)
+    assert filled.phase == 'matched' and filled.match.quantity == 1, filled.reason
+    final = book.confirm(key, filled.match.identifier, at=NOW+5*S)
+    result = statement(trades.Opening(D(0), None), final.deliveries * 2, NOW+5*S)
+    assert result.fees.additional_cost_usd == D('0.039996')
+    assert result.cash_change_usd == D('-200.019996')
+    assert result.open_quantity == 2 and result.open_basis_usd == D('199.98')
 
 
 @pytest.mark.parametrize('stage', ['dispatch', 'match'])
@@ -375,3 +461,102 @@ def test_delayed_venue_cancel_preserves_event_time_without_backdating_knowledge(
     assert book.reservations == (order,)
     with pytest.raises(ValueError):
         book.match(key, seen(BUY, NOW+7*S, order=order, matched='1'))
+
+
+def test_settlement_refuses_an_older_observation_after_a_conflicting_readback():
+    book, order = sent()
+    key = order.identifier
+    book.cancel(key, at=NOW+2*S)
+    book.acknowledge(Terminal(key, 'cancelled', NOW+3*S, D(0)))
+    working = seen(BUY, NOW+5*S, order=order, status='pending_cancel').account
+    with pytest.raises(ValueError, match='Order still working'):
+        book.reconcile(key, account=working, at=NOW+5*S)
+    assert book.reservations == (order,)
+    older = replace(ENTRY, observed_at=NOW+4*S, known_at=NOW+6*S)
+    with pytest.raises(ValueError, match='Settlement observation regressed'):
+        book.reconcile(key, account=older, at=NOW+6*S)
+    assert book.reservations == (order,)
+    future = replace(ENTRY, observed_at=NOW+8*S, known_at=NOW+8*S)
+    with pytest.raises(ValueError, match='Missing current account'):
+        book.reconcile(key, account=future, at=NOW+6*S)
+    clean = replace(ENTRY, observed_at=NOW+7*S, known_at=NOW+7*S)
+    assert book.reconcile(key, account=clean, at=NOW+7*S).phase == 'reconciled'
+    assert not book.reservations
+
+
+@pytest.mark.parametrize(('refusal', 'reason'), [
+    ('missing-watchlist', 'Missing current market replay'),
+    ('missing-quote', 'Missing executable quote'),
+    ('inventory-mismatch', 'Venue inventory differs from matches'),
+    ('stopped-order', 'Order cannot execute in this state'),
+    ('before-terminal', 'Awaiting terminal status or outstanding confirmations'),
+    ('ambiguous-holdings', 'Ambiguous settlement holdings'),
+])
+def test_refused_readback_retains_reservation_against_older_settlement(refusal, reason):
+    book, order = sent()
+    key = order.identifier
+    book.cancel(key, at=NOW+2*S)
+    terminal = Terminal(key, 'cancelled', NOW+3*S, D(0))
+    at = NOW+5*S
+    frame = seen(BUY, at, order=order, status='pending_cancel')
+    if refusal == 'ambiguous-holdings':
+        book.acknowledge(terminal)
+        account = replace(frame.account, working=(),
+                          holdings=(POSITION, replace(POSITION, symbol='SPY/')))
+        with pytest.raises(ValueError, match=reason):
+            book.reconcile(key, account=account, at=at)
+    elif refusal == 'before-terminal':
+        with pytest.raises(ValueError, match=reason):
+            book.reconcile(key, account=frame.account, at=at)
+    elif refusal == 'stopped-order':
+        earlier = seen(BUY, terminal.at, order=order, status='pending_cancel')
+        request = replace(earlier.request, market=replace(earlier.request.market, quote=None))
+        assert book.match(key, replace(earlier, request=request)).reason == 'Missing executable quote'
+        with pytest.raises(ValueError, match=reason):
+            book.match(key, frame)
+    else:
+        if refusal == 'missing-watchlist':
+            market = replace(frame.request.market, current=None)
+            frame = replace(frame, request=replace(frame.request, market=market))
+        elif refusal == 'missing-quote':
+            market = replace(frame.request.market, quote=None)
+            frame = replace(frame, request=replace(frame.request, market=market))
+        else:
+            holding = replace(POSITION, ask=D(frame.request.market.quote.ask))
+            frame = replace(frame, account=replace(frame.account, holdings=(holding,)))
+        update = book.match(key, frame)
+        assert update.phase == 'cancel_pending' and update.reason == reason and update.match is None
+
+    cutoff = NOW+6*S
+    if refusal != 'ambiguous-holdings':
+        book.acknowledge(terminal, at=cutoff)
+    older = replace(ENTRY, observed_at=NOW+4*S, known_at=cutoff)
+    with pytest.raises(ValueError, match='Settlement observation regressed'):
+        book.reconcile(key, account=older, at=cutoff)
+    assert book.reservations == (order,)
+    fresh = NOW+7*S
+    clean = replace(ENTRY, observed_at=fresh, known_at=fresh)
+    assert book.reconcile(key, account=clean, at=fresh).phase == 'reconciled'
+    assert not book.reservations
+
+
+@pytest.mark.parametrize('account_changes', [
+    pytest.param({'scope': replace(SCOPE, symbol='QQQ')}, id='wrong-scope'),
+    pytest.param({'holdings': (None,)}, id='malformed'),
+    pytest.param({'connected': False}, id='disconnected'),
+    pytest.param({'known_at': NOW+6*S}, id='known-after-cutoff'),
+])
+def test_untrusted_readback_does_not_block_valid_settlement(account_changes):
+    book, order = sent()
+    key = order.identifier
+    book.cancel(key, at=NOW+2*S)
+    book.acknowledge(Terminal(key, 'cancelled', NOW+3*S, D(0)))
+    at = NOW+5*S
+    account = replace(seen(BUY, at).account, **account_changes)
+    with pytest.raises(ValueError):
+        book.reconcile(key, account=account, at=at)
+    assert book.reservations == (order,)
+    cutoff = NOW+6*S
+    older = replace(ENTRY, observed_at=NOW+4*S, known_at=cutoff)
+    assert book.reconcile(key, account=older, at=cutoff).phase == 'reconciled'
+    assert not book.reservations

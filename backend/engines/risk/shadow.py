@@ -111,6 +111,13 @@ def check_exit(reserved, account, market, remaining):
                   and not working_on(account, account.scope.symbol), 'Incompatible exit readback')
 
 
+def recheck_entry(request, proposal, *, account, quantity, ceiling, plans, equity_adjustment):
+    """Replay a proved isolated purchase without changing the retained claims."""
+    return ReservationBook()._assess(
+        request, proposal, cutoff=proposal.at, account=account, quantity=quantity,
+        ceiling=ceiling, plans=plans, equity_adjustment=equity_adjustment)
+
+
 class ReservationBook:
     """Single replay writer. No release on time, restart or presumed execution.
 
@@ -126,13 +133,28 @@ class ReservationBook:
         self._last = None
         self._settled_at = None
         self._cash_ceiling = None
+        self._unknown_sale_gross = rules.ZERO
 
     @property
     def reservations(self):
         return tuple(self._reservations.values())
 
+    def spendable_cash(self, cash):
+        """Allow reported unknown-fee proceeds without adding them to buying power."""
+        rules.require(rules.exact(cash, zero=True), 'Invalid risk inputs')
+        if self._cash_ceiling is None:
+            return max(rules.ZERO, cash - self._unknown_sale_gross)
+        rules.require(cash <= self._cash_ceiling + self._unknown_sale_gross,
+                      'Cash exceeds reconciled funds')
+        return min(cash, self._cash_ceiling)
+
     def assess(self, request, proposal, *, cutoff, account, quantity, ceiling=None, plans=()):
         """Admit an exact number of shares or veto. Never submit or assume a fill."""
+        return self._assess(request, proposal, cutoff=cutoff, account=account, quantity=quantity,
+                            ceiling=ceiling, plans=plans)
+
+    def _assess(self, request, proposal, *, cutoff, account, quantity, ceiling, plans,
+                equity_adjustment=rules.ZERO):
         shadow = None
         with localcontext(Context(prec=80)):
             try:
@@ -160,6 +182,7 @@ class ReservationBook:
                         self._schedule = schedule
                     except _BAD as error:
                         cost_error = error
+                    account = replace(account, cash=self.spendable_cash(account.cash))
                 shadow = _compare(account, decision, side, notional)
                 if not shadow.allowed:
                     return rules.Result(cutoff, shadow.reason, shadow, None)
@@ -171,13 +194,12 @@ class ReservationBook:
                 if side == 'buy':
                     if self._reservations:
                         raise ValueError('An earlier reservation still needs reconciliation')
-                    if self._cash_ceiling is not None and account.cash > self._cash_ceiling:
-                        raise ValueError('Cash exceeds reconciled funds')
                     if shadow.limit != Decimal(decision.quote.bid):
                         raise ValueError('Unexpected entry limit')
                     if cost_error is not None:
                         raise cost_error
-                    rules.entry_bound(request, decision, account, quantity, notional, bound)
+                    rules.entry_bound(request, decision, account, quantity, notional, bound,
+                                      equity_adjustment=equity_adjustment)
                     origin = decision.plan.identity
                 else:
                     if quantity > decision.inventory.quantity or shadow.limit > Decimal(decision.quote.bid):
@@ -191,8 +213,9 @@ class ReservationBook:
                 reason = str(error) if type(error) is ValueError else 'Invalid risk inputs'
                 return rules.Result(cutoff, reason, shadow, None)
             self._reservations[scope.symbol] = reservation
-            if rules.exact(account.cash, zero=True) and (side == 'buy' or self._cash_ceiling is None):
-                self._cash_ceiling = account.cash
+            if self._cash_ceiling is None and rules.exact(account.cash, zero=True):
+                self._cash_ceiling = (account.cash if side == 'buy'
+                                      else self.spendable_cash(account.cash))
             return rules.Result(cutoff, 'Reserved in replay', shadow, reservation)
 
     def reconcile(self, reserved, terminal, deliveries, *, account, cutoff):
@@ -209,7 +232,9 @@ class ReservationBook:
             # sale proceeds add no buying power and never prevent an exit.
             change = statement.cash_change_usd
             rules.require(reserved.side != 'buy' or change is not None, 'Unknown purchase cost')
-            if self._cash_ceiling is not None and change is not None:
+            if change is None:
+                self._unknown_sale_gross += terminal.quantity * reserved.limit
+            elif self._cash_ceiling is not None:
                 self._cash_ceiling += change
             self._last = self._settled_at = cutoff
             del self._reservations[symbol]
