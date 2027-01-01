@@ -286,7 +286,8 @@ parallel. The owner subsequently approved the offline P08 combined
 statement, then approved P09 Reporting and P10 market inputs in parallel.
 The owner approved P11 Strategy and P12 Risk for offline replay. P12 uses
 the reviewed P11 interface. The owner then approved P13 for synthetic
-execution replay. P14–P16 require a separate decision.
+execution replay and P14 for an invented session. P15 and P16 still
+require a separate decision.
 
 Use invented records and controlled business clocks through P14. The only
 performance exceptions in this plan are P09 and P14 measurements on fixed local
@@ -420,6 +421,59 @@ recovery, connection to a broker, or authority to place orders.
 Run `.venv/bin/python -m pytest -q tests/test_execution_replay.py`.
 These cases exercise invented depth and delivery sequences. They cannot
 establish real queue priority, latency, fill probability or returns.
+
+### Replay a day with an unfinished exit
+
+Run the [P14 session](../backend/engines/execution/session.py) from the
+repository root. Both runs start flat with $10,000 of invented cash.
+The first scan uses 36 completed five-minute bars and 20 prior sessions.
+All times below are UTC on the fictional February 3, 2027 trading day.
+
+```sh
+.venv/bin/python -m backend.engines.reporting.session --measure
+.venv/bin/python -m backend.engines.reporting.session --timely
+```
+
+| Time | What to check |
+| --- | --- |
+| 17:30 | A trading halt removes SPY from the watchlist. Skip the setup without substituting another symbol. |
+| 17:35 | After trading resumes, reserve 0.08 share. Only a later executable quote can fill the order. |
+| 17:40 | The bid reaches the target during a new breakout. Sell the holding even with new entries halted. |
+| 17:45 | Skip the next breakout. Five minutes have yet to pass since reconciliation. |
+| 17:50 | A fresh plan permits a second purchase of 0.08 share. |
+| 17:55 | The exchange revises the close from 21:00 to 18:00. Scanner withdraws the list. The stop exit sells 0.04 share and cancels the remainder. |
+
+The correction first becomes available at 17:55. Earlier decisions retain
+the original calendar. Scanner still excludes a day known to close early
+from the start. The entry halt at 17:40 permits sales. A trading halt
+has different consequences for available quotes.
+
+Compare the last two checks in the text report.
+
+- **Delayed receipt.** At 18:00 the venue holds 0.04 share. Accounting
+  still records 0.08 share and Risk retains the full reservation.
+  The receipt arrives at 18:00:10. Reconciliation releases the claim.
+  The remaining 0.04 share still needs supervision. The closed session
+  prevents another sale.
+- **Timely receipt.** With `--timely`, the same receipt arrives at
+  17:58. After reconciliation a new order sells only the residual
+  0.04 share. The session ends flat.
+
+Add `--statement` to print the standalone daily HTML report. At midnight,
+Accounting applies the simulated two-basis-point fee per fill and a $1
+daily service charge. The last bid has expired. The open position therefore
+has no after-cost total. Health also lacks a current heartbeat.
+Neither example measures investment performance.
+
+`--measure` writes local monotonic samples in nanoseconds to standard error.
+Decision time covers Strategy through the optional Risk reservation,
+including the disposable simulator comparison. Dispatch and match have
+separate samples. Market preparation, statement generation, network delays
+and broker processing fall outside those measurements. The text report
+shows quote age and simulated receipt delay separately. P14 sets no target.
+
+Run `.venv/bin/python -m pytest -q tests/test_intraday_session.py` to check
+both endings, including the cash and share differences while a fill is in transit.
 
 ### First combined statement
 
