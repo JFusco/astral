@@ -134,17 +134,18 @@ def _coverage(row):
         return 'coverage_gap'
 
 
-def _validate(row, case, expected, windows):
-    if type(row.schema) is not str or row.schema != 'synthetic-archive-v1':
-        return 'unsupported_schema'
-    if not _identity(row.identity, case.identity.kind) or row.identity != case.identity:
-        return 'identity_mismatch'
-    if not _span(row.span) or row.span != expected:
-        return 'unregistered_span'
+def _validate_revision(row):
     if type(row.revision) is not int or row.revision < 1:
         return 'invalid_revision'
     if row.replaces is not None and type(row.replaces) is not int:
         return 'invalid_revision'
+
+
+def _validate(row, expected, windows):
+    if not _span(row.span) or row.span != expected:
+        return 'unregistered_span'
+    if problem := _validate_revision(row):
+        return problem
     if not _known(row.published) or not row.span[1] <= row.published <= row.available:
         return 'invalid_clock'
     if _protected(row.span[0], row.available, windows):
@@ -164,27 +165,40 @@ def _permission(row, kind, cutoff):
 def _select(rows, case, span, cutoff, windows):
     revisions, reasons = {}, set()
     for row in rows:
+        if type(row.schema) is not str or row.schema != 'synthetic-archive-v1':
+            reasons.add('unsupported_schema')
+            continue
+        if not _identity(row.identity, case.identity.kind) or row.identity != case.identity:
+            reasons.add('identity_mismatch')
+            continue
         # Rights observations can only restrict use through evaluation. Later
         # content cannot replace decision inputs or reinstate stale rights.
         late = row.part == 'inputs' and row.available > case.decision
-        problem = None if late else _validate(row, case, span, windows)
+        problem = _validate_revision(row) if late else _validate(row, span, windows)
         reason = problem or _permission(row, case.identity.kind, cutoff)
         if reason:
             reasons.add(reason)
-        elif not late and revisions.setdefault(row.revision, row) != row:
+            continue
+        kept = revisions.setdefault(row.revision, row)
+        if row != kept:
             reasons.add('conflicting_revision')
     if reasons:
         return None, reasons
-    previous = None
+    previous = selected = None
     for number, row in enumerate(sorted(revisions.values(), key=lambda r: r.revision), 1):
         if row.revision != number or row.replaces != (previous.revision if previous else None):
             return None, {'broken_history'}
-        if previous and (row.published < previous.published or row.available < previous.available):
+        if previous and row.available < previous.available:
             return None, {'reversed_history'}
         previous = row
-    if previous is None:
+        if row.part == 'inputs' and row.available > case.decision:
+            continue
+        if selected and row.published < selected.published:
+            return None, {'reversed_history'}
+        selected = row
+    if selected is None:
         return None, {'missing_coverage'}
-    return previous, set()
+    return selected, set()
 
 
 def preflight(registrations, manifests, *, kind: str, cutoff: datetime) -> dict[str, Decision]:

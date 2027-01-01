@@ -99,15 +99,18 @@ def test_decision_and_evaluation_freeze_distinct_views_with_no_future_revision_l
     assert not after.selected and after.reasons == ('outcome.unsupported_rights',)
 
 
-@pytest.mark.parametrize('kind,case,inputs,others', [
+INPUT_INVENTORIES = [
     pytest.param('market', CASE, INPUT, (OUTCOME,), id='market'),
     pytest.param('news', CONTEXT, ARTICLE, (), id='news'),
-])
+]
+
+
+@pytest.mark.parametrize('kind,case,inputs,others', INPUT_INVENTORIES)
 def test_later_content_cannot_replace_inputs_or_reinstate_use_rights(kind, case, inputs, others):
     def evaluate(*rows, cutoff=CUTOFF):
         return screen(*rows, *others, case=case, kind=kind, cutoff=cutoff)
 
-    newer = replace(inputs, revision=2, replaces=1, published=AT + HOUR, available=AT + HOUR)
+    newer = replace(inputs, revision=2, replaces=1, published=AT + HOUR, available=AT + HOUR + TICK)
     assert evaluate(inputs, newer) == evaluate(inputs)
     expired = replace(inputs, expires=CUTOFF)
     assert evaluate(expired, newer, cutoff=CUTOFF - TICK).selected == (expired, *others)
@@ -118,6 +121,56 @@ def test_later_content_cannot_replace_inputs_or_reinstate_use_rights(kind, case,
     after = evaluate(granted_again, inputs, withdrawn)
     assert not after.selected and after.reasons == ('inputs.unsupported_rights',)
     assert evaluate(inputs, replace(withdrawn, available=CUTOFF + TICK)) == evaluate(inputs)
+
+    gap = evaluate(granted_again, inputs)
+    assert gap == evaluate(inputs, granted_again)
+    assert not gap.selected and gap.reasons == ('inputs.broken_history',)
+    before_grant = CUTOFF - TICK
+    assert evaluate(granted_again, inputs, cutoff=before_grant) == evaluate(inputs, cutoff=before_grant)
+    assert evaluate(granted_again, inputs, newer) == evaluate(inputs)
+
+    unknown_schema = replace(newer, schema='unknown-v2')
+    unsupported = evaluate(inputs, unknown_schema)
+    assert not unsupported.selected and unsupported.reasons == ('inputs.unsupported_schema',)
+    before_revision = newer.available - TICK
+    assert evaluate(inputs, unknown_schema, cutoff=before_revision) == evaluate(inputs, cutoff=before_revision)
+
+    foreign = replace(newer, identity=replace(inputs.identity, feed='other'))
+    malformed = replace(newer, identity=replace(inputs.identity, venue=''))
+    for invalid in (foreign, malformed):
+        rows = (inputs, invalid, granted_again)
+        result = evaluate(*rows)
+        assert result == evaluate(*reversed(rows))
+        assert not result.selected and result.reasons == ('inputs.identity_mismatch',)
+        assert evaluate(*rows, cutoff=before_revision) == evaluate(inputs, cutoff=before_revision)
+
+    result = evaluate(inputs, foreign, withdrawn)
+    assert result == evaluate(withdrawn, foreign, inputs)
+    assert not result.selected
+    assert result.reasons == ('inputs.identity_mismatch', 'inputs.unsupported_rights')
+
+
+@pytest.mark.parametrize('kind,case,inputs,others', INPUT_INVENTORIES)
+@pytest.mark.parametrize('changes', [
+    pytest.param({'expires': CUTOFF + 3 * HOUR}, id='expiry'),
+    pytest.param({'published': AT + HOUR + TICK}, id='publication'),
+    pytest.param({'coverage': ((AT - HOUR, AT - HOUR / 2), (AT - HOUR / 2, AT - TICK))},
+                 id='coverage'),
+])
+def test_late_duplicate_revisions_must_agree_on_all_metadata(kind, case, inputs, others, changes):
+    newer = replace(inputs, revision=2, replaces=1, published=AT + HOUR, available=AT + HOUR + TICK)
+    conflict = replace(newer, **changes)
+    rows = (inputs, newer, conflict, *others)
+    options = dict(case=case, kind=kind)
+    result = screen(*rows, **options)
+    assert result == screen(*reversed(rows), **options)
+    assert not result.selected and result.reasons == ('inputs.conflicting_revision',)
+
+    baseline = screen(inputs, *others, **options)
+    assert screen(inputs, newer, replace(newer), *others, **options) == baseline
+    assert screen(inputs, conflict, *others, **options) == baseline
+    earlier = dict(options, cutoff=newer.available - TICK)
+    assert screen(*rows, **earlier) == screen(inputs, *others, **earlier)
 
 
 def test_future_unregistered_inventory_cannot_change_a_historical_report():
@@ -140,11 +193,19 @@ def test_history_cannot_be_repaired_by_reordering_the_rows(changes, reason):
     assert not result.selected and result.reasons == (f'outcome.{reason}',)
 
 
-def test_conflicting_first_availability_cannot_be_resolved_by_order():
-    conflict = replace(OUTCOME, available=CUTOFF)
-    result = screen(OUTCOME, INPUT, conflict)
-    assert result == screen(conflict, INPUT, OUTCOME)
-    assert not result.selected and result.reasons == ('outcome.conflicting_revision',)
+@pytest.mark.parametrize('case,original,others,available', [
+    pytest.param(CASE, OUTCOME, (INPUT,), CUTOFF, id='market-outcome'),
+    pytest.param(CASE, INPUT, (OUTCOME,), AT + TICK, id='market-input'),
+    pytest.param(CONTEXT, ARTICLE, (), AT + TICK, id='news-input'),
+])
+def test_conflicting_first_availability_cannot_be_resolved_by_order(case, original, others, available):
+    conflict = replace(original, available=available)
+    options = dict(case=case, kind=case.identity.kind)
+    result = screen(original, conflict, *others, **options)
+    assert result == screen(conflict, original, *others, **options)
+    assert not result.selected and result.reasons == (f'{original.part}.conflicting_revision',)
+    if case.identity.kind == 'news':
+        assert screen(original, conflict, cutoff=AT, **options) == screen(original, cutoff=AT, **options)
 
 
 @pytest.mark.parametrize('changes,reason', [
