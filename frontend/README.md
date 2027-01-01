@@ -1,6 +1,6 @@
 # ASTRAL Next.js frontend
 
-The sole UI is a Next.js 16.4.3 App Router application with React 19.3.1,
+The sole UI is a Next.js 16.4.6 App Router application with React 19.3.1,
 strict TypeScript, Tailwind 4.3.3 and Motion 14.6.0. Python owns every engine,
 ledger, risk decision, provider connection and order submission. Effect is deferred.
 
