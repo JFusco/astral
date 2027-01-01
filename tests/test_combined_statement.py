@@ -90,6 +90,13 @@ def test_late_fees_and_invoice_replace_only_their_own_estimates_and_preserve_pri
         original.combined_usd = D(0)
 
 
+def test_estimated_trading_fee_keeps_combined_result_estimated_after_operating_charges_post():
+    result = replay(cutoff=at(20))
+    assert [line.status for line in result.daily_lines] == ['confirmed', 'confirmed']
+    assert result.trading.fees.status == 'estimated'
+    assert result.combined_usd == D('10.95') and result.status == 'estimated'
+
+
 def test_multiday_allowance_uses_prior_attempts_but_only_this_day_enters_the_statement():
     start, end = at(-90000).date(), at(86400).date()
     plan = replace(PLAN, start=start, end=end, fixed_cents=301, known_at=at(-172800))
@@ -128,6 +135,16 @@ def test_embedded_costs_are_informational_and_subcent_execution_fees_remain_exac
     assert result.trading.fees.embedded_usd == 2
     assert result.trading.trading_net_usd == D('13.9963')
     assert result.combined_usd == D('12.4963')
+
+
+def test_unknown_embedded_fee_withholds_combined_result_with_both_source_amounts_known():
+    embedded = record('commission', -200, trades.Fee(
+        'commission', 'embedded-usd', None, 'USD', 'unknown'))
+    result = replay((OPEN, BUY, embedded, SELL, MARK), cutoff=at(20))
+    assert result.trading.trading_net_usd == D('14')
+    assert result.operating_cost_usd == D('1.65')
+    assert 'unknown_fee' in result.issues
+    assert result.combined_usd is None and result.status == 'unknown'
 
 
 def test_a_late_fill_updates_its_event_day_while_a_new_day_cannot_enter_that_statement():

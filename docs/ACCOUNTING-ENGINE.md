@@ -162,8 +162,10 @@ earnings. It never deducts an embedded cost twice.
 - `costs-confirmed` describes the costs only. The result remains
   hypothetical, including any open gain.
 - `unknown` means there is no supported combined amount. Check `issues`
-  and the source statements for missing evidence. Contradictory inputs
-  and incompatible intervals or owners raise an error.
+  and the source statements for missing or unreconciled evidence. Conflicting
+  latest marks for an open position and unreconciled fill cash return
+  `unknown` and record an issue. Conflicting duplicates, broken revision
+  chains, and incompatible intervals or owners raise `ValueError`.
 
 Run `.venv/bin/python -m pytest -q tests/test_combined_statement.py` from
 the repository root to replay the invented cases.
