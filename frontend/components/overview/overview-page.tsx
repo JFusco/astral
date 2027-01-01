@@ -7,6 +7,7 @@ import { PortfolioCards } from "./portfolio-cards";
 import { SelectionState } from "./selection";
 import { UniverseSection } from "./universe-section";
 import { PositionsPanel } from "./positions-panel";
+import { IntradayPanel } from "./intraday/intraday-panel";
 import { EquityChart } from "./equity-chart";
 import { ExecutionStream } from "./execution-stream";
 import { IntelligenceFeed } from "./intelligence-feed";
@@ -39,6 +40,7 @@ export function OverviewPage({ view }: { view: string | null }) {
           <UniverseSection />
           <PositionsPanel />
         </div>
+        <IntradayPanel />
       </SelectionState>
       <div className="mb-6 grid grid-cols-1 gap-6 lg:grid-cols-2 xl:grid-cols-3">
         <EquityChart />
