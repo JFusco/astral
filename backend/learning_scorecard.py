@@ -67,7 +67,8 @@ def _aligned(prices, forecasts):
         trend = levels[day - 2 * _DAY] > levels[day - 3 * _DAY]
         if repeat != str(int(trend)) or label != str(int(levels[day] > levels[day - _DAY])):
             raise ValueError('Misaligned direction label or lagged signal')
-        # Labels are cross-checks only. The earlier study classified ties as up.
+        # Labels are cross-checks only. The earlier study counted a model
+        # probability of exactly 0.5 as up.
         signals.append((False, True, trend, predicted[2] >= Decimal('0.5'), predicted[3] >= Decimal('0.5')))
         days.append(day)
     if len(days) < 2 or days[-1] != last:

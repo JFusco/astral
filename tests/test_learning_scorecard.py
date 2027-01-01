@@ -60,6 +60,22 @@ def test_delay_changes_signal_day_without_shifting_returns_or_reusing_labels():
     assert paths(changed, 0)['crypto']['exposure'] == '10'
 
 
+@pytest.mark.parametrize('bps', [0, 30, 50])
+def test_combined_delay_changes_exposure_and_switch_costs(bps):
+    bars, predictions = invented()
+    predictions = predictions.replace(b',0.8,', b',0.2,', 1)
+    report = compare_fixture(bars, predictions)['report']
+    retained = 1 - Decimal(bps) / 10000
+    for delay, exposure, daily in (
+        (0, '11', [110 * retained, 99 * retained ** 2]),
+        (1, '01', [100, 90 * retained ** 2]),
+    ):
+        combined = paths(report, bps=bps, delay=delay)['combined']
+        assert combined['exposure'] == exposure
+        assert list(map(Decimal, combined['daily_index'])) == daily
+        assert Decimal(combined['terminal_index']) == daily[-1]
+
+
 def test_first_loss_uses_initial_peak_and_last_day_entry_pays_both_sides():
     data = invented((101, 100, 99, 100, 90), ('0.8', '0.9'))
     report = compare_fixture(*data)['report']
@@ -87,8 +103,9 @@ def test_archive_refuses_substitutions_and_fixture_report_binds_even_unchanged_d
 
 @pytest.mark.parametrize('bad', [
     pytest.param(lambda b, f: (b.replace(b'btc,', b'eth,'), f), id='wrong-market'),
-    pytest.param(lambda b, f: (b.replace(b',110', b',0'), f), id='zero-price'),
+    pytest.param(lambda b, f: (b.replace(b',98', b',0'), f), id='zero-price'),
     pytest.param(lambda b, f: (b.replace(b'2020-12-31', b'2020-12-30'), f), id='duplicate-day'),
+    pytest.param(lambda b, f: (b + b'\n' + b.rsplit(b'\n', 1)[-1], f), id='duplicate-final-price'),
     pytest.param(lambda b, f: (b, f.replace(b',0.8,', b',NaN,')), id='not-finite'),
     pytest.param(lambda b, f: (b, f.replace(b',0.8,', b',1.1,')), id='not-probability'),
     pytest.param(lambda b, f: (b, f.replace(b',1,0.6', b',0,0.6')), id='target-mismatch'),

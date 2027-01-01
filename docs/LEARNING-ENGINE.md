@@ -226,10 +226,11 @@ dates stay fixed.
 
 The dates align with each path's daily index and exposure bits.
 `terminal_gap_points` compares ending levels with cash, BTC and the
-repeat rule. Drawdown measures the worst daily decline from a prior
-peak, including the initial 100. It misses intraday losses. Calendar
-returns compound across segments. The geometric 30-day equivalent
-rescales the whole period's growth and cannot predict monthly income.
+repeat rule. Drawdown measures the largest percentage fall from the
+highest index value so far, including the initial 100, to a later daily
+close. It misses intraday losses. Calendar returns compound across
+segments. The geometric 30-day equivalent rescales the whole period's
+growth and cannot predict monthly income.
 
 These scenarios omit taxes, subscriptions, execution constraints and
 account-specific costs. The assumed switching charge has no connection
