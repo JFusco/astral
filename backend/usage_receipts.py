@@ -43,7 +43,8 @@ class Attempt:
     available_at: datetime
 
     @property
-    def queue_delay(self) -> timedelta:
+    def event_to_start_delay(self) -> timedelta:
+        """Elapsed time from the event to this attempt's start, including earlier attempts on a retry."""
         return self.started_at - self.event_at
 
     @property
@@ -89,6 +90,7 @@ _IDS = ('run_id', 'book_id', 'session_id', 'event_id', 'attempt_id', 'delivery_i
         'provider_id', 'service_id', 'plan_version', 'source_id')
 _TIMES = ('event_at', 'started_at', 'finished_at', 'available_at', 'received_at')
 _REQUIRED = frozenset((*_IDS, *_TIMES, 'version', 'unit', 'outcome'))
+_ALLOWED = _REQUIRED | {'units'}
 
 
 def _utc(value):
@@ -98,7 +100,7 @@ def _utc(value):
 
 
 def _parse(row):
-    if row.keys() - {'units'} != _REQUIRED:
+    if not _REQUIRED.issubset(row):
         raise ValueError('Unexpected usage receipt fields')
     if (type(row['version']) is not str or row['version'] != VERSION
             or type(row['unit']) is not str or row['unit'] not in UNITS
@@ -138,6 +140,8 @@ def summarize(rows, *, cutoff):
     for row in rows:
         if type(row) is not dict or any(type(k) is not str for k in row):
             raise ValueError('Unexpected usage receipt envelope')
+        if row.keys() - _ALLOWED:
+            raise ValueError('Unexpected usage receipt fields')
         if _utc(row.get('received_at')) > cutoff:
             continue
         delivery = _parse(row)

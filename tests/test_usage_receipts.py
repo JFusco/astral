@@ -36,8 +36,9 @@ def test_retries_count_once_each_and_redelivery_cannot_refresh_evidence():
     usage, = report.usage
     assert (usage.attempts, usage.unknown_attempts, usage.units) == (2, 0, 30)
     attempt = report.first_deliveries[0].attempt
-    assert (attempt.queue_delay, attempt.processing_time, attempt.publication_delay) == (
-        TICK, 2*TICK, 3*TICK)
+    assert attempt.event_to_start_delay == TICK
+    assert report.first_deliveries[1].attempt.event_to_start_delay == 11*TICK
+    assert (attempt.processing_time, attempt.publication_delay) == (2*TICK, 3*TICK)
     assert report.first_deliveries[0].delivery_delay == 4*TICK
     assert (attempt.counter.source_id, attempt.counter.plan_version, attempt.event_id) == (10, 9, 4)
 
@@ -51,6 +52,9 @@ def test_only_received_evidence_is_known_and_future_conflicts_cannot_change_it()
     assert at_receipt == summarize([first], cutoff=first['received_at'])
     assert at_receipt.usage[0].units == 11
     assert summarize([first, dict(later, version='future')], cutoff=first['received_at']) == at_receipt
+    with pytest.raises(ValueError) as exc:
+        summarize([first, dict(later, account='private-value')], cutoff=first['received_at'])
+    assert 'private-value' not in str(exc.value)
     with pytest.raises(ValueError, match='Conflicting'):
         summarize([first, later], cutoff=END)
 
