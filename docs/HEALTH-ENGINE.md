@@ -82,6 +82,40 @@ because another component is green. This is the currently instrumented inventory
 not a claim that every possible operating-system or third-party capability has
 an active probe.
 
+## Offline receipt health
+
+The P07 [offline assessment](../backend/engines/health/observations.py)
+uses invented Telemetry receipts and an independent heartbeat. It runs
+outside the Health process and dashboard. A result cannot authorize a
+trade or change a worker.
+
+Call `assess(rows, monitors=..., heartbeats=..., cutoff=...)` with a UTC
+cutoff. Supply lists or tuples of receipt rows, `Monitor` targets and
+`Heartbeat` records. Each monitor declares the run, book, session,
+provider, service and source to watch, a positive freshness limit and
+whether it should be active. Each target and label must be unique. Use
+`quotes`, `research`, `news` and `reconciliation`. Invalid configuration or
+cutoff raises a fixed error. The result exposes only the label, version,
+mode, cutoff, status, reason and source and heartbeat times. It omits
+receipt IDs, private data, usage amounts and free text.
+
+1. Use only evidence received by the cutoff. Malformed or contradictory
+   evidence makes the assessment unknown. Missing heartbeat evidence or
+   a heartbeat emitted more than 30 seconds ago also means unknown.
+   Replaying a heartbeat cannot change its emission time.
+2. With a current heartbeat, report an explicitly disabled monitor as
+   inactive. Silence from an active monitor is never proof of inactivity.
+3. For active monitors, compare source events first. Use finish time to
+   order retries. A failure wins a tie. Failed or timed-out work degrades
+   the monitor. Cached, skipped and cancelled attempts cannot restore it.
+4. A completed observation is fresh through its declared age limit.
+   Measure age from the original event. Late receipt or redelivery cannot
+   refresh it. If evidence is missing or stale, the monitor stays degraded
+   even after its heartbeat returns.
+
+Run `.venv/bin/python -m pytest -q tests/test_health_observations.py`
+from the repository root to exercise the offline cases.
+
 ## Cadence, heartbeat and changes
 
 Local assessments run every 10 seconds after the preceding bounded cycle.
