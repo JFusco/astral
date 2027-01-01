@@ -121,27 +121,34 @@ class ReservationBook:
                 if scope.symbol in self._reservations:
                     raise ValueError('Duplicate or unreconciled reservation')
                 notional = quantity * Decimal(decision.quote.ask)
+                bound = cost_error = None
+                if side == 'buy':
+                    try:
+                        bound = rules.current_cost(decision, ceiling, plans)
+                        # Pin valid pricing for retries even if this size is vetoed.
+                        schedule = (ceiling.scope.usage, ceiling.counter, ceiling.max_requests, bound.plan)
+                        if self._schedule is not None and self._schedule != schedule:
+                            raise ValueError('Changed cost registration')
+                        self._schedule = schedule
+                    except _BAD as error:
+                        cost_error = error
                 shadow = _compare(account, decision, side, notional)
                 if not shadow.allowed:
                     return rules.Result(cutoff, shadow.reason, shadow, None)
-                if any(order.symbol == scope.symbol for order in account.working):
+                from backend.engine import symbol_for
+
+                if any(symbol_for(order.symbol) == scope.symbol for order in account.working):
                     raise ValueError('Working order for this instrument')
                 if (shadow.quantity != quantity or quantity < account.minimum
                         or shadow.limit <= 0 or shadow.limit % scope.price_tick):
                     raise ValueError('Simulator size or limit mismatch')
-                bound = None
                 if side == 'buy':
                     if self._reservations:
                         raise ValueError('An earlier reservation still needs reconciliation')
                     if shadow.limit != Decimal(decision.quote.bid):
                         raise ValueError('Unexpected entry limit')
-                    bound = rules.current_cost(decision, ceiling, plans)
-                    # A failed entry may be retried, but never under a cheaper
-                    # assumption for the same registered book and service day.
-                    schedule = (ceiling.scope.usage, ceiling.counter, ceiling.max_requests, bound.plan)
-                    if self._schedule is not None and self._schedule != schedule:
-                        raise ValueError('Changed cost registration')
-                    self._schedule = schedule
+                    if cost_error is not None:
+                        raise cost_error
                     rules.entry_bound(request, decision, account, quantity, notional, bound)
                     origin = decision.plan.identity
                 else:

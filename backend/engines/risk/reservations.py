@@ -104,7 +104,8 @@ def _exposure(account, symbol, ask, *, buying):
     seen = set()
     held = ZERO
     for row in account.holdings:
-        require(type(row) is Holding and _etf(row.symbol) and row.symbol not in seen
+        require(type(row) is Holding and type(row.symbol) is str and row.symbol.strip()
+                and (not buying or _etf(row.symbol)) and row.symbol not in seen
                 and exact(row.quantity) and exact(row.intraday, zero=True)
                 and row.intraday <= row.quantity, 'Unreconciled holding')
         if buying:
@@ -115,7 +116,8 @@ def _exposure(account, symbol, ask, *, buying):
             held = row.intraday
     identifiers = set()
     for order in account.working:
-        require(type(order) is Working and _etf(order.symbol) and order.side in ('buy', 'sell')
+        require(type(order) is Working and type(order.symbol) is str and order.symbol.strip()
+                and (not buying or _etf(order.symbol)) and order.side in ('buy', 'sell')
                 and order.book in ('intraday', 'swing', 'manual')
                 and order.status in ('new', 'partially_filled', 'pending_cancel', 'submitting', 'unknown')
                 and type(order.identifier) is str and order.identifier.strip()
@@ -156,17 +158,17 @@ def validate(request, proposal, account, cutoff, quantity):
 
 def _reproduce(request, decision, account, quantity, notional):
     plan = decision.plan
-    scope, terms = account.scope, request.terms
+    scope, market, terms = account.scope, request.market, request.terms
     require(terms.equity == account.equity and terms.cash_cap <= account.cash
             and terms.minimum == account.minimum and exact(account.fee_bps, zero=True)
             and terms.fee_bps == account.fee_bps, 'Funding, minimum or fee changed')
-    # Run the frozen calculator independently. Never accept a supplied signal,
-    # quantity, digest or reference as a substitute for the actual result.
+    # Rerun the frozen calculator using the original input representations.
+    # The matching account values can have a different Decimal scale.
     result = risk.propose(
-        bars=closed_bars(request.market), horizon='intraday', kind='etf',
-        as_of=decision.at.isoformat(), entry=Decimal(decision.quote.ask), equity=account.equity,
-        cash_cap=terms.cash_cap, notional_cap=terms.notional_cap, increment=scope.quantity_step,
-        minimum=account.minimum, tick=scope.price_tick, fee_bps=account.fee_bps)
+        bars=closed_bars(market), horizon='intraday', kind='etf',
+        as_of=decision.at.isoformat(), entry=Decimal(decision.quote.ask), equity=terms.equity,
+        cash_cap=terms.cash_cap, notional_cap=terms.notional_cap, increment=market.scope.quantity_step,
+        minimum=terms.minimum, tick=market.scope.price_tick, fee_bps=terms.fee_bps)
     require(result['version'] == plan.planner_version == risk.VERSION
             and result['input_sha256'] == plan.input_sha256
             and result['signal'] == 'entry_candidate' and result['cost_hurdle_passed'] is True

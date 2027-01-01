@@ -41,10 +41,21 @@ def test_assume_exhausted_allowance_and_price_all_attempts_with_no_fixed_charge(
 
 def test_late_conflict_never_changes_an_earlier_bound_or_falls_back_after_expiry():
     later = replace(CARD, known_at=NOW+S, rates=(replace(PRICE, per_unit=D(0)),))
+    redelivery = replace(CARD, rates=(replace(
+        PRICE, per_unit=D('0.0050'), billable=frozenset(reversed(OUTCOMES))),))
     result = marginal_bound(LIMIT, (CARD,), cutoff=NOW)
-    assert marginal_bound(LIMIT, (later, CARD, CARD), cutoff=NOW) == result
+    assert marginal_bound(LIMIT, (later, CARD, redelivery), cutoff=NOW) == result
     with pytest.raises(ValueError):
         marginal_bound(LIMIT, (CARD, later), cutoff=NOW+S)
+
+
+@pytest.mark.parametrize('invalid', [
+    replace(CARD, rates=(replace(PRICE, included=False),)),
+    replace(CARD, fixed_cents=D(CARD.fixed_cents)),
+], ids=['boolean-allowance', 'decimal-fixed-cents'])
+def test_equal_values_do_not_make_an_invalid_redelivery_usable(invalid):
+    with pytest.raises(ValueError):
+        marginal_bound(LIMIT, (CARD, invalid), cutoff=NOW)
 
 
 @pytest.mark.parametrize('change', [

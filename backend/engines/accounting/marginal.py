@@ -63,39 +63,43 @@ def marginal_bound(ceiling: Ceiling, plans: tuple[expenses.Plan, ...], *, cutoff
     until = datetime.combine(scope.day, time.min, UTC) + timedelta(days=1)
     if ceiling.expires_at < until:
         raise ValueError('Request ceiling does not cover the trading day')
-    visible = []
+    selected = None
     for plan in plans:
         if type(plan) is not expenses.Plan or not _utc(plan.known_at):
             raise ValueError('Missing plan provenance')
-        if plan.known_at <= cutoff:
-            visible.append(plan)
-    if not visible:
+        if plan.known_at > cutoff:
+            continue
+        if (plan.version != expenses.VERSION or plan.currency != 'USD'
+                or not _ids(plan.plan_id, plan.provider_id, plan.service_id, plan.plan_version)
+                or plan.plan_id not in scope.plan_ids
+                or (plan.provider_id, plan.service_id, plan.plan_version)
+                != (counter.provider_id, counter.service_id, counter.plan_version)
+                or not _utc(plan.expires_at) or plan.expires_at < until
+                or type(plan.start) is not date or type(plan.end) is not date
+                or not plan.start <= scope.day < plan.end
+                or (plan.fixed_cents is not None
+                    and (type(plan.fixed_cents) is not int or plan.fixed_cents < 0))
+                or type(plan.rates) is not tuple or len(plan.rates) != 1):
+            raise ValueError('Ambiguous, foreign or expired plan')
+        rate, = plan.rates
+        if (type(rate) is not expenses.Rate or rate.unit != counter.unit
+                or type(rate.included) is not int or rate.included < 0
+                or type(rate.per_unit) is not Decimal or not rate.per_unit.is_finite()
+                or rate.per_unit < 0 or not -12 <= rate.per_unit.as_tuple().exponent <= 12
+                or rate.per_unit.adjusted() > 12
+                or type(rate.billable) is not frozenset or type(rate.free) is not frozenset
+                or rate.billable & rate.free or rate.billable | rate.free != frozenset(OUTCOMES)):
+            raise ValueError('Unbounded metered price')
+        if selected is None:
+            selected = plan
+        elif plan != selected:
+            raise ValueError('Ambiguous, foreign or expired plan')
+    if selected is None:
         raise ValueError('No plan available')
-    plan = visible[0]
-    if (plan.version != expenses.VERSION or plan.currency != 'USD'
-            or not _ids(plan.plan_id, plan.provider_id, plan.service_id, plan.plan_version)
-            or plan.plan_id not in scope.plan_ids
-            or (plan.provider_id, plan.service_id, plan.plan_version)
-            != (counter.provider_id, counter.service_id, counter.plan_version)
-            or not _utc(plan.expires_at) or plan.expires_at < until
-            or type(plan.start) is not date or type(plan.end) is not date
-            or not plan.start <= scope.day < plan.end
-            or type(plan.rates) is not tuple or len(plan.rates) != 1
-            or any(repr(row) != repr(plan) for row in visible)):
-        raise ValueError('Ambiguous, foreign or expired plan')
-    rate, = plan.rates
-    if (type(rate) is not expenses.Rate or rate.unit != counter.unit
-            or type(rate.included) is not int or rate.included < 0
-            or type(rate.per_unit) is not Decimal or not rate.per_unit.is_finite()
-            or rate.per_unit < 0 or not -12 <= rate.per_unit.as_tuple().exponent <= 12
-            or rate.per_unit.adjusted() > 12
-            or type(rate.billable) is not frozenset or type(rate.free) is not frozenset
-            or rate.billable & rate.free or rate.billable | rate.free != frozenset(OUTCOMES)):
-        raise ValueError('Unbounded metered price')
 
     # No allowance assumed. With daily ties-to-even, adding exactly one cent
     # can move a prior half cent from zero to two cents. Bound both endpoints.
-    delta = Fraction(rate.per_unit) * ceiling.max_requests * 100
+    delta = Fraction(selected.rates[0].per_unit) * ceiling.max_requests * 100
     whole, remainder = divmod(delta.numerator, delta.denominator)
     upper = whole + int(bool(remainder) or whole % 2 == 1)
-    return Bound(ceiling, plan, cutoff, upper)
+    return Bound(ceiling, selected, cutoff, upper)

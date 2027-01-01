@@ -216,7 +216,8 @@ share prices. Keep each book in one process with one writer.
    The proof covers one dedicated USD plan with a single request meter. It
    uses the P08 book and plan inventory and a P06 rate known at the cutoff.
    The ceiling and plan must cover the rest of the UTC day. The book pins
-   the first valid schedule even if the incremental cost vetoes the entry.
+   the first valid schedule once a buy reaches simulator comparison, even
+   if the simulator or incremental cost check vetoes the entry.
    A closed-day statement alone cannot prove a current bound. Assume every
    request is billable and no allowance remains. Bound the change between
    rounded daily bills, including half-cent ties. Subscription spend remains

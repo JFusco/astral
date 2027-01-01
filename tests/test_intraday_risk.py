@@ -32,6 +32,7 @@ FREE = replace(CARD, rates=(replace(PRICE, per_unit=ZERO),), start=NOW.date(),
                end=END.date(), known_at=NOW, expires_at=END)
 METERED = replace(FREE, rates=(replace(PRICE, per_unit=D('0.004')),))
 PENDING = Working('other', 'IWM', 'buy', D(1), D(20), D(20), 'intraday', 'new')
+SPY_SYMBOLS = ('SPY', 'SPY/', 'SP/Y', '/SPY')
 
 
 def assess(book=None, *, case=None, proposal=None, **overrides):
@@ -192,6 +193,18 @@ def test_risk_replans_with_the_original_cutoff_and_independently_checks_referenc
     assert calls[0] == calls[1]
 
 
+def test_replanning_accepts_equivalent_account_decimals_but_refuses_changed_equity():
+    scope = replace(SCOPE, quantity_step=D('0.0010'), price_tick=D('0.010'))
+    account = replace(ACCOUNT, scope=scope, equity=D('100000.00'),
+                      minimum=D('0.0010'), fee_bps=D('0.00'))
+    result = assess(account=account)
+    assert result.shadow.allowed and result.reservation.quantity == QTY
+
+    changed = assess(account=replace(account, equity=D('100001')))
+    assert changed.shadow.allowed and not changed.reservation
+    assert 'Funding, minimum or fee changed' in changed.reason
+
+
 def test_protective_exit_uses_only_reconciled_inventory_and_skips_entry_checks():
     case = held(bid='98', ask='98.01')
     case = replace(case, market=replace(case.market, current=None, bars=()))
@@ -208,6 +221,61 @@ def test_protective_exit_uses_only_reconciled_inventory_and_skips_entry_checks()
     assert not assess(case=case, account=replace(account, session_open=False)).reservation
     pending = replace(PENDING, symbol='SPY', ask=position.ask, side='sell', quantity=D('0.1'))
     assert not assess(case=case, account=replace(account, working=(pending,)), quantity=D('0.3')).reservation
+
+
+@pytest.fixture
+def held_spy():
+    case = held(bid='98', ask='98.01')
+    at = case.market.at
+    position = holding('SPY', value='98', sleeve='0.3')
+    return case, replace(ACCOUNT, observed_at=at, known_at=at, holdings=(position,))
+
+
+@pytest.mark.parametrize('symbol,matching', [
+    *((symbol, True) for symbol in SPY_SYMBOLS),
+    ('BTC', False), ('BTC/USD', False), ('IWM', False),
+])
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_exit_waits_for_working_orders_matching_the_simulator_instrument(held_spy, symbol, matching, side):
+    case, account = held_spy
+    quantity = D('0.1')
+    pending = replace(PENDING, symbol=symbol, side=side, quantity=quantity)
+    readback = replace(account, working=(pending,))
+    book = ReservationBook()
+    result = assess(book, case=case, account=readback, quantity=quantity)
+    assert result.shadow.allowed and result.shadow.quantity == quantity
+    if matching:
+        assert result.reason == 'Working order for this instrument' and result.reservation is None
+        assert assess(book, case=case, account=readback, quantity=quantity) == result
+    else:
+        assert result.reservation.side == 'sell' and result.reservation.quantity == quantity
+
+
+@pytest.mark.parametrize('symbol', SPY_SYMBOLS)
+def test_exit_preserves_server_veto_when_working_sell_consumes_the_sleeve(held_spy, symbol):
+    case, account = held_spy
+    pending = replace(PENDING, symbol=symbol, side='sell', quantity=D('0.3'))
+    result = assess(case=case, account=replace(account, working=(pending,)), quantity=D('0.1'))
+    assert not result.shadow.allowed and result.reservation is None
+    assert result.reason == result.shadow.reason == 'No unreserved position quantity to sell'
+
+
+@pytest.mark.parametrize('exposure', [
+    dict(holdings=(holding('BTC'),)),
+    dict(working=(replace(PENDING, symbol='BTC'),)),
+], ids=['holding', 'working-order'])
+def test_unrelated_non_etf_exposure_blocks_entries_but_allows_protective_exits(exposure):
+    account = replace(ACCOUNT, **exposure)
+    assert not assess(account=account).reservation
+
+    case = held(bid='98', ask='98.01')
+    at = case.market.at
+    quantity = D('0.3')
+    position = Holding('SPY', D(1), D(98), D(100), D('98.01'), quantity)
+    account = replace(account, observed_at=at, known_at=at, holdings=(position, *account.holdings))
+    result = assess(case=case, account=account, quantity=quantity, ceiling=None, plans=())
+    assert result.shadow.allowed and result.reservation.side == 'sell'
+    assert result.reservation.quantity == quantity
 
 
 def test_fresh_exit_uses_current_bid_independently_of_entry_exposure_marks():
@@ -235,6 +303,47 @@ def test_retry_cannot_shrink_the_budget_or_change_the_rate_after_a_veto():
         result = assess(book, case=case, account=account, quantity=D(1), ceiling=ceiling, plans=(plan,))
         assert result.shadow.allowed and not result.reservation
     assert assess(case=case, account=account, quantity=D(1), plans=(METERED,)).reservation
+
+
+@pytest.mark.parametrize('plans, changed', [
+    ((METERED,), True), ((FREE,), False), ((replace(FREE, rates=()),), False), ((), False),
+], ids=['changed-price', 'same-price', 'invalid-initial-price', 'unpriced'])
+def test_simulator_veto_preserves_valid_cost_registration_for_a_smaller_retry(plans, changed):
+    book = ReservationBook()
+    initial = assess(book, quantity=D('0.998'), plans=plans)
+    assert not initial.shadow.allowed and initial.reason == initial.shadow.reason
+    assert 'Strategy unprotected' in initial.reason
+    assert not initial.reservation
+
+    retry = assess(book)
+    assert retry.shadow.allowed
+    if changed:
+        assert not retry.reservation and retry.reason == 'Changed cost registration'
+        assert assess().reservation.quantity == QTY
+    else:
+        assert retry.reservation.quantity == QTY
+
+
+@pytest.mark.parametrize('missing', ['cash', 'equity', 'day_equity', 'highwater'])
+@pytest.mark.parametrize('plan', [
+    pytest.param(METERED, id='metered'),
+    pytest.param(FREE, id='free'),
+    pytest.param(replace(FREE, rates=()), id='invalid-price'),
+])
+def test_interrupted_simulator_comparison_preserves_valid_cost_registration(missing, plan):
+    book = ReservationBook()
+    initial = assess(book, account=replace(ACCOUNT, **{missing: None}), plans=(plan,))
+    assert initial.reason == 'Invalid risk inputs' and initial.reservation is None
+
+    retry = assess(book)
+    assert retry.shadow.allowed
+    if plan is METERED:
+        assert retry.reason == 'Changed cost registration' and retry.reservation is None
+        same_price = assess(book, plans=(METERED,))
+        assert same_price.shadow.allowed and same_price.reservation is None
+        assert same_price.reason == 'Incremental cost exceeds reward or stress budget'
+    else:
+        assert retry.reservation.quantity == QTY
 
 
 def second_instrument():
