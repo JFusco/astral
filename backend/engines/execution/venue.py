@@ -22,7 +22,7 @@ COUNTER = usage.Counter(1, 1, 1, 1, 'requests')
 RATE = expenses.Rate('requests', 0, D(0), frozenset(usage.OUTCOMES), frozenset())
 PLAN = expenses.Plan(1, 1, 1, 1, START.date(), END.date(), 'USD', 100, (RATE,), START,
                      expires_at=END + timedelta(days=1))
-BOUND = marginal.Ceiling(BOOK, COUNTER, 3, START, END)
+BOUND = marginal.Ceiling(BOOK, COUNTER, 6, START, END)
 
 
 @dataclass(frozen=True, slots=True)

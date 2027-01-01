@@ -131,6 +131,14 @@ def test_stale_mark_withholds_unfinished_day_total_and_flat_control_pays_every_c
     assert complete.operating_cost_usd == unfinished.operating_cost_usd == D('1.00')
     assert complete.combined_usd == timely.at_close.cash - 10000 - complete.operating_cost_usd
 
+    for session, daily, expected in ((late, unfinished, 5), (timely, complete, 6)):
+        metered = sum(len(line.allocations) for line in daily.daily_lines)
+        buy_ceilings = [
+            review.risk.reservation.bound.ceiling.max_requests
+            for review in session.reviews if review.decision.action == 'buy_candidate'
+        ]
+        assert metered == expected <= min(buy_ceilings)
+
 
 def test_measuring_real_stages_cannot_change_decisions_or_simulated_delays(monkeypatch, late):
     ticks = count(1_000, 37)
