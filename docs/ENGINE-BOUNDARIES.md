@@ -71,15 +71,20 @@ flowchart LR
 
 ### Offline engine modules
 
-These four modules run on invented records. They have no role in service
-startup, paper orders or access to historical data.
+These modules use invented records. They have no role in service startup,
+paper orders or access to historical data.
 
 | Owner | Module under `backend/engines/` | Public behavior |
 | --- | --- | --- |
 | Scanner | [scanner/watchlist.py](../backend/engines/scanner/watchlist.py) | Rank a market-only watchlist and explain gaps and expiry. |
 | Telemetry | [telemetry/usage.py](../backend/engines/telemetry/usage.py) | Measure attempts and delays without double-counting deliveries. |
+| Health | [health/observations.py](../backend/engines/health/observations.py) | Check receipt freshness and the independent heartbeat without disclosing account data. |
 | Accounting | [accounting/trades.py](../backend/engines/accounting/trades.py) | Reconcile fills, fees and marks for each book. |
 | Research | [research/archive_eligibility.py](../backend/engines/research/archive_eligibility.py) | Check market and news inventories separately before reading any payload. |
+
+[Operating expenses](ACCOUNTING-ENGINE.md) belong to Accounting. Health
+turns receipts into [observations](HEALTH-ENGINE.md#offline-receipt-health)
+without publishing charge amounts or account details.
 
 ### Records and corrections
 
