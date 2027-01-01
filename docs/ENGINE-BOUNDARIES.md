@@ -2,7 +2,7 @@
 
 User direction, October 25, 2026: combine offline data/outcome evaluation and
 model-research evaluation, and agree on boundaries before implementation.
-The user approved this contract on October 25, 2026. It does not enable a worker or authorize
+The original five boundaries date to October 25, 2026. This agreement does not enable a worker or authorize
 model calls, orders, strategy promotion, subscriptions or tax filings.
 
 ## Responsibilities
@@ -12,16 +12,143 @@ model calls, orders, strategy promotion, subscriptions or tax filings.
 | Risk | Deterministic eligibility, sizing, exposure, loss limits and entry vetoes | Model judgment, automatic policy changes, a guarantee of fill/exit prices | Existing rules in `backend/risk.py`, with enforcement and broker guards in `backend/engine.py` |
 | Health | Assess availability, freshness, incidents and recovery from observations; maintain its own heartbeat | Performance/cost accounting, order authority, enabling workers after recovery | Separate `backend/health_engine.py` process and ledger |
 | Telemetry | Record operational measurements: worker activity, durations, attempts, tokens, usage, errors and data lineage | Decide profitability, infer invoices from token counts, change trading behavior | Existing events, worker observations and usage receipts; not yet a separate complete subsystem |
-| Accounting | Reconcile fills, fees, custody and cash flows; calculate realized/unrealized P&L and platform costs; retain lot, invoice and export records | Invent missing fees, declare expenses deductible, delay protective exits or alter risk rules | On-demand gross/custody/fee proof in `backend/accounting_engine.py` (see ACCOUNTING-ENGINE.md); no complete net P&L, basis completeness or tax-ready export |
+| Accounting | Reconcile fills, fees, custody and cash flows; calculate realized/unrealized P&L and platform costs; retain lot, invoice and export records. In the offline study, value remaining inventory using dated Research marks and supply Risk with marginal-cost evidence available at the decision cutoff. | Invent missing fees, declare expenses deductible, delay protective exits or alter risk rules | On-demand gross/custody/fee proof in `backend/accounting_engine.py` (see ACCOUNTING-ENGINE.md); no complete net P&L, basis completeness or tax-ready export |
 | Learning | Offline outcome evaluation and model-research evaluation with explicit evidence limitations | Live strategy changes, risk overrides, automatic promotion, broker execution or unscheduled model calls | Decision/evidence recording plus the on-demand offline audit in `backend/learning_engine.py`; no training or promotion |
 
 The `experiments/gate-data-adapters-v1.json` and `-v2.json` manifests record
 adapter source hashes at registration only. No code enforces them, and they do
 not describe later versions of those files.
 
-These are responsibility boundaries, not a requirement to build five services.
-Keep each proof as small as it needs to be. Strategy, research and broker
-execution continue to use their existing deterministic enforcement paths.
+## How one intraday decision works
+
+On January 1, 2027 the owner agreed to ten responsibilities for the
+[offline intraday study](ROADMAP.md#offline-intraday-study). The five existing
+boundaries above still apply. The next five rows describe the proposed division
+of work. Keep the current Python services, independent Health process and
+single paper writer. Each agent is a deterministic function with named inputs,
+outputs and refusal reasons. No model call belongs in a trade decision.
+
+| Engine | Proposed output and readers | Current boundary |
+| --- | --- | --- |
+| Research | Point-in-time market and session facts for Scanner, Strategy and Risk. Supply Execution with later executable quotes that include depth and size units, and Accounting with dated marks for remaining inventory. Send news separately to Reporting and required evidence checks. | The existing research cycle combines more inputs, including article evidence. |
+| Scanner | Rank and update the market-only watchlist for Strategy and Reporting. Explain changes, expiry and coverage. Execution reads the current version for entry revalidation. | This offline list is separate from the current reviewed research picks. It grants no eligibility. |
+| Strategy | Propose an entry, exit or new re-entry to Risk, or record a wait. Monitor held inventory after list removal. | The current intraday entry path supplies a hold and no signal bar. Held positions can still generate exits. |
+| Execution | Track reservations with Risk, report status to Strategy and send confirmed fills and corrections to Accounting. Reconcile uncertainty before retrying. | The simulator has no broker authority. The existing writer retains locks, verification and durable intent. |
+| Reporting | Present decisions, exceptions, Health and dated Accounting statements. Retain the original evidence for offline evaluation. | The dashboard reads saved audits. It cannot recalculate money or authorize actions. |
+
+The arrows show who reads each result. Telemetry observes work across engines.
+Health assesses allowlisted observations independently. A heartbeat never
+authorizes an entry. Risk checks current inputs at the decision itself.
+
+```mermaid
+flowchart LR
+  Research -->|market only| Scanner
+  Research -->|bars and quotes| Strategy
+  Research -->|required evidence| Risk
+  Research -->|news context| Reporting
+  Research -->|later executable quotes with depth and size units| Execution
+  Research -->|dated valuation marks| Accounting
+  Scanner -->|watchlist| Strategy
+  Scanner -->|coverage| Reporting
+  Scanner -->|current watchlist version for entries| Execution
+  Strategy -->|proposal| Risk
+  Strategy -->|wait| Reporting
+  Risk -->|bounded decision| Execution
+  Risk -->|veto| Reporting
+  Execution -->|exposure| Risk
+  Execution -->|inventory| Strategy
+  Execution -->|fills and fees| Accounting
+  Execution -.->|attempts| Telemetry
+  Telemetry -->|usage| Accounting
+  Telemetry -->|observations| Health
+  Telemetry -->|timing| Reporting
+  Health -->|incidents| Reporting
+  Accounting -->|marginal-cost evidence at decision cutoff| Risk
+  Accounting -->|statement| Reporting
+  Reporting -->|evidence| Learning
+  Learning -.->|offline findings| Reporting
+```
+
+### Records and corrections
+
+Each producer publishes a typed, versioned result. Readers reject unknown
+versions and conflicting duplicates. Preserve the evidence behind each decision.
+
+- Identify the producer and schema version, run, mode, book, session, instrument,
+  venue, source and feed where applicable. Link each result to its input IDs,
+  versions and decision cutoff. Keep replay and paper books separate.
+- Distinguish the logical event, action attempt, delivery and economic charge.
+  A retry gets a new attempt ID. Redelivery cannot multiply usage or charges.
+  A correction links to the prior revision and retains its economic identity.
+- Record event time, first usable time and expiry in UTC. Apply only revisions
+  available at the cutoff. Preserve earlier views. Keep local monotonic timing
+  outside deterministic decision inputs and fingerprints.
+- Use exact decimals and explicit units, currency, quantity increments and
+  price ticks. Distinguish zero, unknown, estimated and confirmed values.
+  Withhold dependent totals when evidence expires or reconciliation fails.
+- Match usage to a service, plan version and covered interval. Telemetry records
+  measurements and delays without private payloads. Accounting reconciles
+  charges, including bundled usage. Learning receives classified evidence
+  for human review only. It cannot change any engine.
+
+The separately reviewed P02 Scanner contract takes precedence for its inputs,
+output, identity and clock. P10 adapts those records to this common vocabulary.
+
+### Trace a fill, a veto and an outage
+
+1. Research supplies a sealed market window. Scanner ranks A ahead of B.
+   Strategy proposes A on a fresh quote. Risk validates costs and reserves
+   exposure. Execution records a simulated partial fill on a later quote.
+   Accounting books only the filled quantity. Telemetry records each attempt.
+2. A later halt blocks a fresh entry in A even if Health last reported success.
+   Risk records the veto. Scanner never substitutes B. Strategy keeps evaluating
+   stop, target, time and trend exits for held inventory after list removal.
+   Execution tracks working and uncertain orders and reservations through final
+   reconciliation.
+3. A missing acknowledgment leaves the remaining reservation in place.
+   Reconcile before retrying. Health reports stale observations. Reporting
+   shows uncertainty and withholds stale amounts. A later fee correction
+   produces a new [statement revision](ROADMAP.md#first-combined-statement).
+   Learning keeps unresolved outcomes separate from comparable results.
+
+### Entry and exit contract for P11 and P12
+
+For all baselines and challengers in P11–P16, preserve the current entry cost
+  test. Any change requires a separate owner decision.
+
+* When flat, Strategy calls unchanged `risk.propose` with `horizon="intraday"`,
+  validated point-in-time bars, a fresh subsequent executable reference, fixed
+  instrument and fee settings, cutoff and fictional equity and cash. Give
+  unchanged `timing.decide` the same horizon and only the planner’s filtered
+  signal. Raw `price_signal` never authorizes an entry. Wait if planning fails.
+  A proposed size has no authority.
+* Bind the planner version, input digest, symbol, feed, cutoff, settings, entry,
+  stop and target to the proposal. Require current matching evidence and finite
+  tick-valid prices with 0 < stop < entry < target. Preserve the planner’s 1.5
+  ATR stop distance rounded down to the tick on the stop price and target of
+  entry plus twice the resulting distance. These are fixed planning references,
+  never protective orders. Missing or inconsistent inputs mean no entry,
+  reservation or submission.
+* Risk independently reproduces the planner result against the same inputs
+  before reserving. Require a matching entry candidate and cost pass. Net target
+  reward must be positive and at least the stressed loss after the planner’s
+  round-trip fees, 10 bp slippage and instrument-specific loss gap. Also enforce
+  separate marginal costs, exposure and server vetoes. Accounting records actual
+  charges once.
+* On each confirmed partial fill, attach those original references to the
+  inventory. Use the earliest confirmed fill time of the open position until
+  flat. While held, call `timing.decide` in intraday mode with the raw intraday
+  `price_signal` from validated bars, independently of entry planning. If that
+  signal is unavailable, use `hold` and still evaluate stop, target and time
+  exits. Never gate exits, cancellations or recovery on entry checks or
+  watchlist membership. Preserve existing waits for pending orders, invalid
+  quotes and closed ETF sessions.
+* Replay otherwise eligible cases below, at and above the cost boundary. Include
+  a breakout filtered to hold, missing target, invalid stop and tampered
+  references. Verify zero denied-entry reservations and submissions. A failed
+  planner with held inventory and valid `exit_review` still yields
+  `sell_candidate` when timing permits. Later partials cannot reset the one-hour
+  clock. Test all exits after removal from the list.
 
 The [paper account ownership guard](EXECUTOR-OWNERSHIP.md) protects the common
 broker write path across different local databases. It coordinates one verified
