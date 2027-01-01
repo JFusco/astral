@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { gunzipSync } from "node:zlib";
 import { relay } from "../lib/relay";
 const request = (
   path: string,
@@ -91,7 +90,7 @@ describe("local API boundary", () => {
       fetcher,
     );
     expect(response.status).toBe(409);
-    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("cache-control")).toBe("no-store, no-transform");
     expect(await response.json()).toEqual({ detail: "Loss circuit latched" });
     const [url, options] = fetcher.mock.calls[0] as unknown as [
       URL,
@@ -155,17 +154,16 @@ describe("response compression", () => {
   };
   const upstream = (body: unknown) =>
     vi.fn<typeof fetch>(async () => Response.json(body));
-  it("gzips large GET reads the browser accepts and decodes to the same JSON", async () => {
+  it("hands plain JSON to the server for a gzip-eligible GET", async () => {
     const response = await relay(
       request("state", "GET", { "accept-encoding": "gzip, deflate, br" }),
       ["state"],
       upstream(large),
     );
-    expect(response.headers.get("content-encoding")).toBe("gzip");
+    expect(response.headers.get("content-encoding")).toBeNull();
     expect(response.headers.get("vary")).toBe("Accept-Encoding");
     expect(response.headers.get("cache-control")).toBe("no-store");
-    const body = gunzipSync(Buffer.from(await response.arrayBuffer()));
-    expect(JSON.parse(body.toString())).toEqual(large);
+    expect(await response.json()).toEqual(large);
   });
   it("sends raw bytes when gzip is not accepted or the body is small", async () => {
     for (const [encoding, body] of [
@@ -184,8 +182,28 @@ describe("response compression", () => {
         upstream(body),
       );
       expect(response.headers.get("content-encoding"), encoding).toBeNull();
+      expect(response.headers.get("cache-control"), encoding).toBe("no-store, no-transform");
       expect(await response.json(), encoding).toEqual(body);
     }
+  });
+  it("rejects encoded upstream bodies and keeps a mutation outcome uncertain", async () => {
+    const encoded = vi.fn<typeof fetch>(async () =>
+      new Response(new Uint8Array([31, 139]), { headers: { "content-encoding": "gzip" } }),
+    );
+    const state = await relay(request("state"), ["state"], encoded);
+    expect(state.status).toBe(503);
+    expect(await state.json()).toEqual({ detail: "Service unavailable or request timed out." });
+    const order = await relay(
+      request("orders", "POST", {
+        "x-astral-intent": "paper-only",
+        "content-type": "application/json",
+      }),
+      ["orders"],
+      encoded,
+    );
+    expect(order.status).toBe(503);
+    expect((await order.json()).detail).toContain("mutation outcome may be uncertain");
+    expect(encoded).toHaveBeenCalledTimes(2);
   });
   it("never compresses the event stream", async () => {
     const bytes = new TextEncoder().encode("x".repeat(4096));
@@ -200,6 +218,7 @@ describe("response compression", () => {
       ["events"],
       fetcher,
     );
+    expect(response.headers.get("cache-control")).toBe("no-store, no-transform");
     expect(response.headers.get("content-encoding")).toBeNull();
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
   });
@@ -213,6 +232,7 @@ describe("response compression", () => {
       ["orders"],
       upstream(large),
     );
+    expect(response.headers.get("cache-control")).toBe("no-store, no-transform");
     expect(response.headers.get("content-encoding")).toBeNull();
     expect(response.headers.get("vary")).toBeNull();
     expect(await response.json()).toEqual(large);

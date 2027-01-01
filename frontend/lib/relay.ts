@@ -1,5 +1,3 @@
-import { promisify } from "node:util";
-import { gzip } from "node:zlib";
 import { upstreamFetch } from "./upstream";
 import { allowedHost, serviceUrl, type Service } from "./server/services";
 const getPaths = new Map<string, Service>([
@@ -22,10 +20,9 @@ const postPaths = new Set([
   "research/run",
 ]);
 const responseHeaders = {
-  "Cache-Control": "no-store",
+  "Cache-Control": "no-store, no-transform",
   "X-Content-Type-Options": "nosniff",
 };
-const compress = promisify(gzip);
 /** Smaller bodies gain little and cost a gzip header plus CPU. */
 const compressFrom = 1024;
 function acceptsGzip(header: string | null) {
@@ -100,6 +97,10 @@ export async function relay(
       redirect: "manual",
       signal: controller.signal,
     });
+    // The upstream transport reads raw bytes and never requests compression.
+    const coding = response.headers.get("content-encoding");
+    if (coding && coding.trim().toLowerCase() !== "identity")
+      throw new Error("Unexpected upstream content encoding");
     if (path === "events" && response.ok) {
       clearTimeout(timer); // SSE has an idle watchdog in the browser, not a total request timeout.
       if (
@@ -150,17 +151,17 @@ export async function relay(
       "Content-Type":
         response.headers.get("content-type") ?? "application/json",
     });
-    // Next compresses pages but not route handlers, and the backend sends JSON uncompressed.
-    const gzipped =
-      request.method === "GET" &&
-      payload.byteLength >= compressFrom &&
-      acceptsGzip(request.headers.get("accept-encoding"));
-    if (request.method === "GET") replyHeaders.set("Vary", "Accept-Encoding");
-    if (gzipped) replyHeaders.set("Content-Encoding", "gzip");
-    return new Response(
-      gzipped ? new Uint8Array(await compress(payload)) : payload,
-      { status: response.status, headers: replyHeaders },
-    );
+    // Next.js filters Content-Encoding on route responses. Hand it plain
+    // bytes and allow the server to compress only eligible buffered reads.
+    if (request.method === "GET") {
+      replyHeaders.set("Vary", "Accept-Encoding");
+      if (
+        payload.byteLength >= compressFrom &&
+        acceptsGzip(request.headers.get("accept-encoding"))
+      )
+        replyHeaders.set("Cache-Control", "no-store");
+    }
+    return new Response(payload, { status: response.status, headers: replyHeaders });
   } catch {
     clearTimeout(timer);
     request.signal.removeEventListener("abort", abort);

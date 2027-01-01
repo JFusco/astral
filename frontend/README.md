@@ -30,7 +30,10 @@ broker credentials here. The root Python `.env` is independent of this workspace
 - `lib/contracts.ts`: runtime validation and inferred TypeScript contracts.
 - `lib/relay.ts` and `lib/upstream.ts`: exact API allowlist, local host/origin checks,
   uncached forwarding and streaming cancellation. Native Node HTTP preserves the
-  validated browser Host and Origin; Node Fetch replaces Host with the upstream host.
+  validated browser Host and Origin. Node Fetch replaces Host with the upstream host.
+  Return plain bytes to Next.js. The standalone server compresses eligible large
+  GET responses once. Keep `no-transform` on small reads, refused encodings,
+  mutations and event streams to prevent compression and streaming delays.
 - `graphics/`: shared orbital canvas drawing algorithm. The renderer owns cleanup;
   strict TypeScript owns the React/API layer.
 - `styles/app.css`: the only CSS entry, local Fontsource assets and explicit source scans.
