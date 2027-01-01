@@ -81,7 +81,9 @@ def test_exact_cost_boundary_uses_filtered_plan_and_binds_original_inputs():
     below = request('0.79')
     clean = [(D(b.high), D(b.low), D(b.close)) for b in below.market.bars]
     assert risk.price_signal(clean, horizon='intraday')['signal'] == 'entry_candidate'
-    assert decide(below).action == 'wait' and decide(below).plan is None
+    blocked = decide(below)
+    assert blocked.action == 'wait' and blocked.plan is None
+    assert blocked.reason == 'Frozen signal rules have no entry'
     result = decide(request())
     plan = result.plan
     assert result.action == 'buy_candidate' and plan.reward == plan.loss == D('2.30')
@@ -119,13 +121,14 @@ def test_no_entry_with_inconsistent_planner_output(monkeypatch, field, value):
 
 @pytest.mark.parametrize('fault', [
     'removed', 'no-list', 'wrong-run', 'wrong-book', 'wrong-source', 'changed-bar', 'future-bar',
-    'late-quote', 'wrong-feed', 'zero-depth', 'bad-tick', 'before-close', 'stale', 'stale-clock',
+    'late-quote', 'wrong-feed', 'zero-depth', 'fractional-bid', 'bad-tick', 'before-close', 'stale', 'stale-clock',
     'unverified', 'pending', 'halt', 'flat-unknown', 'member-halt', 'revision', 'no-inventory',
     'invalid-clock', 'expiry', 'missing-terms', 'minimum', 'contradictory-quote',
 ])
 def test_no_entry_without_current_matching_evidence(fault):
     m = window()
     q, b = m.quote, m.bars[-1]
+    fresh = observed(m, NOW)
     reason = dict(
         removed=window(removed=True), expiry=observed(m, m.current.watchlist.expires_at),
         stale=replace(m, at=q.event_at+16*S),
@@ -141,7 +144,8 @@ def test_no_entry_without_current_matching_evidence(fault):
         'future-bar': replace(m, bars=(*m.bars[:-1], replace(b, usable_at=NOW+S))),
         'late-quote': replace(m, quote=replace(q, usable_at=NOW+S)),
         'wrong-feed': replace(m, quote=replace(q, feed='uncertain')),
-        'zero-depth': replace(m, quote=replace(q, ask_size=0)),
+        'zero-depth': replace(fresh, quote=replace(fresh.quote, ask_size=0)),
+        'fractional-bid': replace(fresh, quote=replace(fresh.quote, bid_size='0.5')),
         'bad-tick': replace(m, quote=replace(q, ask='100.001')),
         'contradictory-quote': replace(m, quote=replace(q, bid='99.98')),
         'before-close': replace(m, quote=replace(q, event_at=T)),
@@ -157,25 +161,66 @@ def test_no_entry_without_current_matching_evidence(fault):
     }
     answer = decide(requests[fault] if fault in requests else replace(request(), market=markets[fault]))
     assert answer.action == 'wait' and answer.plan is None
+    if fault == 'removed':
+        assert answer.reason == 'Not a current watchlist member'
 
 
-def held(at=NOW+30*S, bid='99.99', ask='100'):
+def test_entry_quote_source_id_must_identify_the_same_sealed_event():
+    m = window()
+    other_quote, = (item for w in m.current.inputs for item in w.records
+                    if type(item) is scanner.Quote and item.instrument == 'QQQ')
+    redelivered = replace(m.quote, received_at=NOW, usable_at=NOW, ask=100)
+    for market in (replace(m, quote=redelivered), observed(m, NOW)):
+        assert decide(replace(request(), market=market)).action == 'buy_candidate'
+    for source_id in (m.bars[-1].source_id, other_quote.source_id, m.clock.source_id):
+        answer = decide(request(quote=replace(m.quote, source_id=source_id)))
+        assert answer.action == 'wait' and answer.plan is None
+
+
+def held(at=NOW+30*S, bid='99.99', ask='100', *, tied=False):
     entry = decide(request()).plan
-    first, last = bought(entry, NOW+S), bought(entry, NOW+5*S, '0.2', 'later')
+    first = bought(entry, NOW+S)
+    last = bought(entry, first.at if tied else NOW+5*S, '0.2', 'later')
     m = observed(window(removed=True), at, bid, ask)
     assert SCOPE.symbol not in m.current.watchlist.members
     return Request(m, (last, first, first), False, True, None)
 
 
-@pytest.mark.parametrize('price,delay,reason', [
-    ('98.80', 20*S, 'stop'), ('102.40', 20*S, 'target'), ('100', HOUR+S, 'holding time'),
+@pytest.mark.parametrize('price,delay,reason,tied', [
+    ('98.80', 20*S, 'stop', False), ('102.40', 20*S, 'target', False),
+    ('100', HOUR+S, 'holding time', False), ('98.80', 20*S, 'stop', True),
+    ('100', HOUR+S, 'holding time', True),
 ])
-def test_exits_survive_removal_unavailable_bars_and_entry_halts(price, delay, reason):
-    r = held(NOW+delay, price, price)
+def test_exits_survive_removal_unavailable_bars_and_entry_halts(price, delay, reason, tied):
+    r = held(NOW+delay, price, price, tied=tied)
     decision = decide(replace(r, market=replace(r.market, bars=(), current=None)))
     assert decision.action == 'sell_candidate' and reason in decision.reason
     assert decision.inventory.opened_at == NOW+S and decision.inventory.quantity == D('0.3')
     assert decision.inventory.plan == r.fills[0].plan and decision.plan is None
+
+
+@pytest.mark.parametrize('bid_size,ask_size', [
+    pytest.param(8, 0, id='empty-ask'), pytest.param('0.5', 5, id='fractional-bid'),
+])
+def test_held_stop_uses_valid_bid_without_entry_depth_minimum(bid_size, ask_size):
+    r = held(bid='98.80', ask='98.81')
+    quote = replace(r.market.quote, bid_size=bid_size, ask_size=ask_size)
+    answer = decide(replace(r, market=replace(r.market, quote=quote)))
+    assert answer.action == 'sell_candidate' and 'stop' in answer.reason
+
+
+@pytest.mark.parametrize('changes', [
+    pytest.param({'event_at': NOW+14*S}, id='stale'),
+    pytest.param({'ask': '98.79'}, id='crossed'),
+    pytest.param({'feed': 'foreign'}, id='wrong-feed'),
+    pytest.param({'ask_size': 'NaN'}, id='invalid-ask-depth'),
+    pytest.param({'bid_size': 0}, id='empty-bid'),
+    pytest.param({'bid_size': 'NaN'}, id='invalid-bid-depth'),
+])
+def test_held_stop_waits_for_invalid_quote(changes):
+    r = held(bid='98.80', ask='98.81')
+    quote = replace(r.market.quote, **changes)
+    assert decide(replace(r, market=replace(r.market, quote=quote))).action == 'wait'
 
 
 def test_intraday_trend_exit_after_removal_does_not_call_the_entry_planner(monkeypatch):
@@ -209,6 +254,9 @@ def test_partial_confirmations_never_reset_the_clock_or_override_existing_waits(
     partial, first, _ = r.fills
     for bad in (replace(first, quantity=D(1)), replace(partial, plan=replace(partial.plan, stop=D(80)))):
         assert decide(replace(r, fills=(first, bad))).action == 'wait'
+    sale = Confirmed(SCOPE, 'sale', first.at, first.known_at, 'sell', D('0.05'))
+    tied = decide(replace(r, fills=(first, sale, partial)))
+    assert tied.action == 'wait' and tied.reason == 'Ambiguous execution order'
 
 
 def test_reentry_waits_for_confirmation_cooldown_new_slot_and_new_quote():

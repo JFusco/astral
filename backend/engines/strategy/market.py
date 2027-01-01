@@ -1,5 +1,5 @@
 """Current ETF observations for the invented replay. Never load an archive."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from fractions import Fraction
@@ -59,7 +59,7 @@ def _observed(item, market):
             'Unverified or unavailable observation')
 
 
-def _prices(item, market, names):
+def _prices(item, market, names, *, allow_zero=()):
     _observed(item, market)
     scope = market.scope
     require((item.instrument, item.feed, item.adjustment, item.price_unit, item.size_unit)
@@ -67,11 +67,12 @@ def _prices(item, market, names):
     fields = [getattr(item, name) for name in names]
     require(all(type(v) in (str, int) for v in fields), 'Invalid price or size')
     values = tuple(map(Decimal, fields))
-    require(all(map(exact, values)), 'Invalid price or size')
+    require(all(exact(value, zero=name in allow_zero) for name, value in zip(names, values)),
+            'Invalid price or size')
     return values
 
 
-def executable(market):
+def executable(market, *, held):
     """Use the exchange event clock for age, and separately require usability."""
     clock, quote = market.clock, market.quote
     require(type(clock) is scanner.Clock and type(clock.session) is scanner.Session,
@@ -87,9 +88,10 @@ def executable(market):
             and clock.is_open is True and start <= clock.event_at <= market.at < end,
             'ETF session is closed or inconsistent')
     require(type(quote) is scanner.Quote, 'Missing executable quote')
-    bid, ask, bids, asks = _prices(quote, market, ('bid', 'ask', 'bid_size', 'ask_size'))
+    bid, ask, bids, asks = _prices(quote, market, ('bid', 'ask', 'bid_size', 'ask_size'),
+                                  allow_zero=('ask_size',) if held else ())
     tick = market.scope.price_tick
-    require(bid <= ask and min(bids, asks) >= 1 and not bid % tick and not ask % tick
+    require(bid <= ask and (held or min(bids, asks) >= 1) and not bid % tick and not ask % tick
             and quote.event_at >= start and market.at - quote.event_at <= timedelta(seconds=15),
             'Invalid or stale executable quote')
     return bid, ask
@@ -124,20 +126,26 @@ def _matches(bar, revision, prices):
             == revision.values)
 
 
-def _subsequent(market, current, window):
+def _subsequent(market, current, window, sealed_windows):
     row, = (r for r in current.rows if r.instrument == market.scope.symbol)
     latest = current.decision_at - row.quote_age
     q = market.quote
     require(q.event_at >= latest and market.clock.event_at >= current.clock.event_at,
             'Superseded quote or clock')
-    quotes = [item for item in window.records if type(item) is scanner.Quote]
-    require(any(item.event_at == latest for item in quotes), 'Missing source quote')
-    for item in quotes:
-        if item.source_id == q.source_id or item.event_at == q.event_at:
-            require(item.event_at == q.event_at and item.instrument == q.instrument
-                    and all(Decimal(getattr(q, k)) == Decimal(getattr(item, k))
-                            for k in ('bid', 'ask', 'bid_size', 'ask_size')),
-                    'Contradictory quote')
+    require(any(type(item) is scanner.Quote and item.event_at == latest for item in window.records),
+            'Missing source quote')
+    for sealed in sealed_windows:
+        for item in (sealed.calendar, sealed.universe, sealed.clock, *sealed.records):
+            same_time = sealed is window and type(item) is scanner.Quote and item.event_at == q.event_at
+            if item.source_id == q.source_id or same_time:
+                # Compare event fields independently of delivery clocks and decimal spelling.
+                require(type(item) is scanner.Quote
+                        and replace(item, source_id=q.source_id, received_at=q.received_at,
+                                    usable_at=q.usable_at, bid=q.bid, ask=q.ask,
+                                    bid_size=q.bid_size, ask_size=q.ask_size) == q
+                        and all(Decimal(getattr(q, k)) == Decimal(getattr(item, k))
+                                for k in ('bid', 'ask', 'bid_size', 'ask_size')),
+                        'Contradictory quote')
 
 
 def current_list(market, bars):
@@ -170,7 +178,7 @@ def current_list(market, bars):
             controls.append(item)
     require(scanner.is_member(current, current.version, scope.symbol, market.at, tuple(controls)),
             'Not a current watchlist member')
-    _subsequent(market, current, window)
+    _subsequent(market, current, window, replay.inputs)
     lines = {line.close_at: line.revisions for line in current.lineage if line.instrument == scope.symbol}
     for bar, prices in zip(market.bars, bars, strict=True):
         chain = lines[bar.event_at]

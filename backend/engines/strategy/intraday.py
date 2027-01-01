@@ -116,7 +116,7 @@ def _decide(request, inventory, bid, ask):
         as_of=now.isoformat(), horizon='intraday', kind='etf', session_open=True,
         quote=dict(at=market.quote.event_at.isoformat(), bid=bid, ask=ask), signal=signal,
         latest_closed_at=closed.isoformat() if closed else None,
-        research_qualified=plan is not None, research_expires_at=expiry.isoformat() if expiry else None,
+        research_qualified=expiry is not None, research_expires_at=expiry.isoformat() if expiry else None,
         quantity=inventory.quantity, entry_at=inventory.opened_at.isoformat() if original else None,
         stop_price=original.stop if original else None, target_price=original.target if original else None,
         last_exit_at=inventory.flat_at.isoformat() if inventory.flat_at else None,
@@ -141,7 +141,7 @@ def decide(request: Request) -> Decision:
         try:
             require(request.pending_order is False, 'Existing or uncertain order needs reconciliation')
             inventory = position(market.scope, request.fills, market.at)
-            bid, ask = executable(market)
+            bid, ask = executable(market, held=bool(inventory.quantity))
             return _decide(request, inventory, bid, ask)
         except _BAD_INPUT as error:
             reason = str(error) if type(error) is ValueError else 'Incomplete or invalid evidence'

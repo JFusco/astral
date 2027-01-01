@@ -82,10 +82,10 @@ def position(scope, fills, at):
         require(seen.setdefault(item.fill_id, item) == item, 'Conflicting confirmation')
 
     quantity = Decimal(0)
-    plan = opened = flat = last_time = known = last_quote = None
+    plan = opened = flat = last_time = last_side = known = last_quote = None
     for item in sorted(seen.values(), key=lambda f: f.at):
-        require(item.at != last_time, 'Ambiguous execution order')
-        last_time = item.at
+        require(item.at != last_time or item.side == last_side, 'Ambiguous execution order')
+        last_time, last_side = item.at, item.side
         known = max(item.known_at, known or item.known_at)
         if item.side == 'buy':
             ref = item.plan
