@@ -3,6 +3,7 @@ import type { Dashboard } from "../../lib/contracts";
 
 // Hold the fixture steady through keyboard navigation. No order or ledger writes.
 async function readback(page: Page, mode: Dashboard["mode"]) {
+  await page.clock.setFixedTime(Date.now());
   await page.addInitScript(() => {
     window.EventSource = class extends EventTarget {
       close() {}
@@ -11,10 +12,11 @@ async function readback(page: Page, mode: Dashboard["mode"]) {
   await page.route("**/api/state", async (route) => {
     const response = await route.fetch();
     const current: Dashboard = await response.json();
-    const base = { symbol: "SPY", price: "102.75", quantity: "2", fee: null };
+    const base = { symbol: "SPY", price: "67535.7538047486801", quantity: "2", fee: null };
     const fills = [
       { ...base, id: "b", side: "sell", at: "2026-01-14T16:03:15Z", price: "103.00", quantity: "1" },
       { ...base, id: "a", side: "buy", at: "2026-01-14T15:12:10Z" },
+      { ...base, id: "c", side: "sell", at: "2026-01-14T15:12:10Z", quantity: "1" },
     ];
     const assets = current.assets.map((asset) =>
       asset.symbol === "SPY" ? { ...asset, quantity: 1 } : { ...asset, quantity: 0 },
@@ -36,10 +38,15 @@ test("watchlist and positions select a single read-only replay with separate sim
   await page.getByRole("button", { name: "Select SPY position" }).press("Enter");
   await expect(watchlist.getByRole("button", { name: "SPY", pressed: true })).toBeVisible();
   const real = page.getByRole("region", { name: "SPY recorded simulator fills" });
-  const buy = real.getByRole("button", { name: /Buy.*102\.75.*15:12:10 UTC/ });
+  const buy = real.getByRole("button", { name: /Buy.*\$67,535\.75.*15:12:10 UTC/ });
   await buy.press("Enter");
   await expect(buy).toBeFocused();
-  await expect(real.getByText("BUY · 2 @ $102.75")).toBeVisible();
+  await expect(real.getByText("BUY · 2 @ $67,535.75")).toBeVisible();
+  await expect(real.getByText(/^▲\s*▼$/)).toBeVisible();
+  const simultaneousSell = real.getByRole("button", { name: /Sell.*\$67,535\.75.*15:12:10 UTC/ });
+  await simultaneousSell.press("Enter");
+  await expect(simultaneousSell).toHaveAttribute("aria-pressed", "true");
+  await expect(real.getByText("SELL · 1 @ $67,535.75")).toBeVisible();
   await expect(real.getByRole("button", { name: /Sell.*16:03:15 UTC/ })).toBeVisible();
 
   const replay = page.getByRole("region", { name: "SPY intraday replay" });

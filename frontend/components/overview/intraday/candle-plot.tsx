@@ -109,7 +109,7 @@ export function CandlePlot({ bars, markers, selected }: Props) {
       ))}
       <span className="absolute -right-16 -bottom-6">UTC</span>
       <span
-        className="absolute inset-y-0 border-x border-cyan/25 bg-cyan/10"
+        className="absolute inset-y-0 border-x border-cyan/50 bg-cyan/10"
         style={{ left: selected * step + "%", width: step + "%" }}
       />
     </div>

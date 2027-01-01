@@ -13,9 +13,17 @@ const stamp = (time: number) => {
   return `${iso.slice(0, 10)} · ${clock}`;
 };
 
-// Retain sub-cent simulator prices and small partials in the execution readout.
-const priceLabel = (price: number) =>
-  Number(price.toFixed(2)) === price ? money(price) : "$" + price;
+const subCent = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  maximumFractionDigits: 8,
+});
+const minimumDisplayPrice = 0.00000001;
+const priceLabel = (price: number) => {
+  if (price >= 0.01) return money(price);
+  if (price < minimumDisplayPrice) return "<" + subCent.format(minimumDisplayPrice);
+  return subCent.format(price);
+};
 const units = (value: Fill["quantity"]) =>
   Number(Number(value).toFixed(9)) === Number(value) ? quantity(value) : String(value);
 
@@ -30,6 +38,15 @@ export function RecordedFills({ symbol, fills, serverTime }: Props) {
   const last = Math.max(...times);
   const high = Math.max(...prices);
   const low = Math.min(...prices);
+  const markers = new Map<string, { time: number; price: number; buy: number; sell: number; selected: boolean }>();
+  for (const point of points) {
+    const { time, price, fill } = point;
+    const key = `${time}:${price}`;
+    const marker = markers.get(key) ?? { time, price, buy: 0, sell: 0, selected: false };
+    marker[fill.side]++;
+    marker.selected ||= point === active;
+    markers.set(key, marker);
+  }
   return (
     <section aria-label={`${symbol} recorded simulator fills`} className={ui.panel}>
       <header className={ui.panelHeading}>
@@ -50,32 +67,28 @@ export function RecordedFills({ symbol, fills, serverTime }: Props) {
                 <span className="text-muted">{stamp(active.time)}</span>
               </div>
               <div aria-hidden="true" className="relative my-3 h-36 rounded border border-line bg-app">
-                <span className="absolute left-2 top-1 text-muted">{money(high)}</span>
-                {high !== low && <span className="absolute bottom-1 left-2 text-muted">{money(low)}</span>}
+                <span className={`absolute left-2 text-muted ${high === low ? "top-1/2 -translate-y-1/2" : "top-1"}`}>
+                  {priceLabel(high)}
+                </span>
+                {high !== low && <span className="absolute bottom-1 left-2 text-muted">{priceLabel(low)}</span>}
                 <div className="absolute inset-y-5 right-6 left-24 border-y border-dashed border-line">
                   <div className="absolute inset-x-0 top-1/2 border-t border-dashed border-line" />
-                  {points.map((p) => {
-                    const buy = p.fill.side === "buy";
-                    const count = points.filter(
-                      (other) => other.time === p.time && other.price === p.price,
-                    ).length;
-                    return (
-                      <span
-                        key={p.fill.id}
-                        className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full bg-app px-1 ${buy ? "text-accent" : "text-status-down"} ${p === active ? "z-10 ring-2 ring-cyan" : ""}`}
-                        style={{
-                          left: (last === first ? 50 : ((p.time - first) / (last - first)) * 100) + "%",
-                          top: (high === low ? 50 : ((high - p.price) / (high - low)) * 100) + "%",
-                        }}
-                      >
-                        {buy ? "▲" : "▼"}
-                        {count > 1 ? " ×" + count : ""}
-                      </span>
-                    );
-                  })}
+                  {[...markers].map(([key, { time, price, buy, sell, selected }]) => (
+                    <span
+                      key={key}
+                      className={`absolute flex -translate-x-1/2 -translate-y-1/2 gap-1 whitespace-nowrap rounded-full bg-app px-1 ${selected ? "z-10 ring-2 ring-cyan" : ""}`}
+                      style={{
+                        left: (last === first ? 50 : ((time - first) / (last - first)) * 100) + "%",
+                        top: (high === low ? 50 : ((high - price) / (high - low)) * 100) + "%",
+                      }}
+                    >
+                      {buy > 0 && <span className="text-accent">▲{buy > 1 ? " ×" + buy : ""}</span>}
+                      {sell > 0 && <span className="text-status-down">▼{sell > 1 ? " ×" + sell : ""}</span>}
+                    </span>
+                  ))}
                 </div>
               </div>
-              <div className="flex flex-wrap justify-between gap-2 text-muted">
+              <div className={`flex flex-wrap gap-2 text-muted ${first === last ? "mr-6 ml-24 justify-center text-center" : "justify-between"}`}>
                 <span>{stamp(first)}</span>
                 {first !== last && <span>{stamp(last)}</span>}
               </div>
