@@ -285,7 +285,8 @@ After P01–P05 merged, the owner approved the offline P06 and P07 work in
 parallel. The owner subsequently approved the offline P08 combined
 statement, then approved P09 Reporting and P10 market inputs in parallel.
 The owner approved P11 Strategy and P12 Risk for offline replay. P12 uses
-the reviewed P11 interface. P13–P16 require a separate decision.
+the reviewed P11 interface. The owner then approved P13 for synthetic
+execution replay. P14–P16 require a separate decision.
 
 Use invented records and controlled business clocks through P14. The only
 performance exceptions in this plan are P09 and P14 measurements on fixed local
@@ -356,6 +357,69 @@ are synthetic prices even when an instrument uses a familiar ticker.
 Run `.venv/bin/python -m pytest -q tests/test_intraday_strategy.py`.
 The tests use the real scanner and planner, including equality at the
 cost boundary, revised inputs, pending orders and exits after removal.
+
+### Replay a reserved order
+
+Use one [ExecutionReplay](../backend/engines/execution/replay.py) per
+invented intraday book and session. This is a single writer in memory.
+Keep the input frames and emitted updates. The simulator has no restart
+recovery, connection to a broker, or authority to place orders.
+
+1. Pass a [Frame](../backend/engines/execution/checks.py), its Strategy
+   decision and the proposed shares to `reserve`. Risk is the sole source
+   of reservations. Use explicit UTC cutoffs in knowledge order. Supply
+   the complete account and working orders, the latest Research and
+   Scanner evidence and all confirmed Strategy history for that symbol.
+2. Call `dispatch` with the reservation ID and current frame. No fill
+   occurs here. For each `match`, set the pending flag and include the
+   exact working remainder, ID, side, limit, book and venue status in
+   the readback. Include all matches so far in venue holdings and cash,
+   even if a fill report has yet to arrive. Never infer an acknowledgment.
+3. Both checkpoints validate the original proposal, fresh executable
+   quote, session, ownership, pending orders and server limits. Entries
+   require the same current list version and a fresh qualifying plan.
+   Keep the original stop, target and limit. For a partially filled buy,
+   verify its position, cash debit and marked equity before replaying
+   the full reservation once. Restore the proved purchase's effect on
+   equity only for reproducing the funding terms. Use current equity
+   for the server vetoes and exposure caps. Unexplained funding,
+   equity or inventory changes end the entry as cancellations.
+   A mark change in another holding also ends the entry if it changes
+   funding equity, even when market value and equity move consistently.
+   A buy in a symbol with manual shares stops at the next checkpoint
+   after a partial fill because replay cannot isolate the purchase from
+   the manual lot.
+   Exits retain their original intent after list removal or an entry halt.
+4. Only a quote observed strictly after dispatch can match. A buy needs
+   an ask at or below the original bid limit. A sale needs a bid at or
+   above its reserved sell limit. Model the resting limit price with no
+   price improvement. Use each observation once. Assume no replenishment
+   within the order. Subtract previously matched shares from displayed
+   depth, round down to the quantity step and leave a tradable remainder. Missing
+   units invalidate the order. A known gap leaves a buy resting and
+   requests cancellation of a sale so it can be repriced after settlement.
+5. `cancel` requests cancellation. A valid match can still race that
+   request until the venue acknowledges it. Invalidated orders cannot
+   match again. `acknowledge` requires a terminal status and the exact
+   matched total. Supply the receipt cutoff separately for delayed venue
+   reports. `confirm` accepts a matched ID once, even if delivered
+   late. Pass the cumulative deliveries to P04 with the book's explicit
+   opening and marks. The fixture applies the supplied per-side rate as
+   a synthetic USD charge. An unknown exit fee stays unknown.
+6. `reconcile` requires all confirmations, agreement with Accounting and a
+   fresh post-terminal account observation with matching inventory and
+   no working order in the name. An older observation cannot supersede a
+   newer valid readback. Only then can Risk release its claim.
+   An inventory reconciliation permits protective exits even if cash
+   lags. Risk caps new buying power using settled cash changes from
+   Accounting. Unknown sale proceeds add no buying power.
+   Append the order's cumulative confirmations once to the prior Strategy
+   history. Buys keep their original plan and fill time. Sales reach
+   Strategy at reconciliation so the cooldown cannot start early.
+
+Run `.venv/bin/python -m pytest -q tests/test_execution_replay.py`.
+These cases exercise invented depth and delivery sequences. They cannot
+establish real queue priority, latency, fill probability or returns.
 
 ### First combined statement
 
