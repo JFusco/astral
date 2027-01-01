@@ -107,11 +107,68 @@ For the [roadmap example](ROADMAP.md#first-combined-statement), the day
 has a $1.00 plan allocation and a $0.50 estimated overage. A later $0.65
 posting replaces that estimate. The day's operating spend changes from
 $1.50 to $1.65. The earlier cutoff still returns $1.50. The actual total
-requires every charge to be confirmed. P08 will combine operating spend
-with trading results.
+requires every charge to be confirmed. The combined statement below uses
+only the costs allocated to its date.
 
 Run `.venv/bin/python -m pytest -q tests/test_operating_expenses.py`
 from the repository root to exercise the offline cases.
+
+## Offline combined statement
+
+The P08 [combined statement](../backend/engines/accounting/statement.py)
+answers one question. Given what was known at the cutoff, how much of a
+simulated day's trading result remained after operating costs?
+
+Call `combined_statement` with the original trade deliveries and usage
+receipts, a `StatementScope`, a UTC cutoff, plans and coverage. Supply
+postings and budgets separately. The result keeps the source statements,
+the selected day's expense lines, the cost of operating that day and the
+hypothetical result in USD. It cannot authorize a trade.
+
+### Choose the interval and owners
+
+- Choose a closed UTC date. Include trade events from midnight up to the
+  next midnight, excluding that endpoint. Supply one replay book and
+  instrument with a flat opening at the first midnight. An idle day still
+  needs this opening. Carrying a position into the day or transferring
+  assets would require a separate valuation at the boundary.
+- Pair that book explicitly with one Telemetry scope. Their identifiers
+  come from different systems. Declare every plan ID in effect that day.
+  Use dedicated subscriptions and one owner for each charge. Record
+  execution fees with the fills and provider bills with the plans.
+  Do not enter a fee in both inputs or assign a shared bill to each book.
+- Supply the billing history needed to account for earlier allowance use.
+  The expense reader reconciles all closed dates in those periods through
+  the cutoff. Supply coverage even for idle dates. Any unresolved issue
+  in that history withholds the operating total. Reconciled neighboring
+  dates affect the allowance but never add their charges to this day.
+
+### Read a correction
+
+The cutoff controls which deliveries, fee revisions and postings are
+visible. Their event or service dates determine where they belong.
+Rerun with the same scope and an earlier cutoff to recover the earlier
+view. Mark freshness is evaluated at the cutoff. The mark is a dated
+observation and open gains can change.
+
+For the [worked example](ROADMAP.md#first-combined-statement), $8 realized
+plus $6 open less $1.40 estimated fees gives $12.60 trading net. Subtract
+$1.00 in plan costs and $0.50 in usage for $11.10. Posting $1.50 in fees
+changes the result to $11.00. Posting the $0.65 overage changes it to
+$10.85. The calculation excludes deposits, withdrawals and budgets from
+earnings. It never deducts an embedded cost twice.
+
+- `estimated` means at least one trading fee or daily cost is estimated.
+- `costs-confirmed` describes the costs only. The result remains
+  hypothetical, including any open gain.
+- `unknown` means there is no supported combined amount. Check `issues`
+  and the source statements for missing or unreconciled evidence. Conflicting
+  latest marks for an open position and unreconciled fill cash return
+  `unknown` and record an issue. Conflicting duplicates, broken revision
+  chains, and incompatible intervals or owners raise `ValueError`.
+
+Run `.venv/bin/python -m pytest -q tests/test_combined_statement.py` from
+the repository root to replay the invented cases.
 
 ## Private operating-cost inputs
 
