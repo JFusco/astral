@@ -157,3 +157,82 @@ promotion decision or permission to trade follows from this example.
 Real inputs require a separately reviewed source, revision, timing and
 cost-coverage contract. A later paired simulation must track both accounts
 independently to measure the effect of changing an entry.
+
+## Could switching costs erase a forecast advantage?
+
+Use the [retrospective comparison](https://github.com/JFusco/astral/issues/58)
+to test two archived BTC forecasts against simple alternatives. The study
+uses previously inspected dates. It measures changes in a price index.
+It cannot establish executable returns or the profitability of the
+registered trading strategy.
+
+### Reproduce the historical comparison
+
+Run this from the project root with the original local research archive.
+Only the two exact CSV files from the December 2026 study qualify. Keep
+the files and reports private and separate from operational evidence.
+
+```python
+from pathlib import Path
+from backend.learning_scorecard import compare_archive
+
+archive = Path("/path/to/market-research-2016-2025-20261230")
+result = compare_archive(
+    (archive / "inputs/btc.csv").read_bytes(),
+    (archive / "results/predictions.csv").read_bytes(),
+)
+for case in result["report"]["scenarios"]:
+    levels = {name: path["terminal_index"] for name, path in case["paths"].items()}
+    print(case["delay_days"], case["cost_per_switch_bps"], levels)
+```
+
+The function checks both file hashes before parsing. Missing, duplicate or
+out-of-order days, inconsistent labels or invalid probabilities stop the
+comparison. Use `compare_fixture` only for invented CSVs with the same
+headers. Include at least three earlier daily prices and one leading
+forecast. Both functions accept bytes in memory and return the report
+and its SHA-256. Neither function loads settings, connects to a provider
+or writes files.
+
+### Read the scorecard
+
+Every index starts at 100. All five follow the same 1,825 UTC days from
+January 2, 2021 through December 31, 2025. January 1 supplies the first
+delayed forecast. Each position is either fully exposed to the BTC price
+change for the day or flat.
+
+| Index | Exposure for day t |
+| --- | --- |
+| `cash` | Always flat with zero interest |
+| `btc` | Always exposed |
+| `repeat` | Exposed if BTC rose from day t−3 to t−2 |
+| `crypto` | Exposed if the BTC and ETH model assigned at least 50% probability to a rise |
+| `combined` | Same threshold with Nasdaq Composite and Treasury yield inputs added |
+
+The earlier study trained on expanding history beginning in 2016 and
+withheld the last seven days before each annual test. Its features used
+crypto dates through t−2 and US market dates through t−5. Historical
+revisions and publication times remain unverified. The comparison uses
+the saved forecasts without refitting. It cross-checks the recorded
+direction against the prices and independently derives the lagged rule.
+
+For each calendar day, multiply the index by the BTC price ratio
+`price[t] / price[t-1]` when exposed. A change in exposure costs 0, 30 or
+50 basis points of the index, depending on the scenario. Apply the cost
+before the daily move. Charge the terminal exit after the last move if
+still exposed. Exposure carries across year boundaries. A one-day delay
+uses the previous signal for both models and the repeat rule. The price
+dates stay fixed.
+
+The dates align with each path's daily index and exposure bits.
+`terminal_gap_points` compares ending levels with cash, BTC and the
+repeat rule. Drawdown measures the largest percentage fall from the
+highest index value so far, including the initial 100, to a later daily
+close. It misses intraday losses. Calendar returns compound across
+segments. The geometric 30-day equivalent rescales the whole period's
+growth and cannot predict monthly income.
+
+These scenarios omit taxes, subscriptions, execution constraints and
+account-specific costs. The assumed switching charge has no connection
+to a verified fee schedule. The comparison cannot reconstruct fills,
+establish G3 evidence, change risk controls or promote a model.
