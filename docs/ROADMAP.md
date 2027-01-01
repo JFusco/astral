@@ -284,7 +284,8 @@ deferrals leaves connected intraday work and swing acceptance unchanged.
 After P01–P05 merged, the owner approved the offline P06 and P07 work in
 parallel. The owner subsequently approved the offline P08 combined
 statement, then approved P09 Reporting and P10 market inputs in parallel.
-P11–P16 describe later work and require a separate decision.
+The owner approved P11 Strategy and P12 Risk for offline replay. P12 uses
+the reviewed P11 interface. P13–P16 require a separate decision.
 
 Use invented records and controlled business clocks through P14. The only
 performance exceptions in this plan are P09 and P14 measurements on fixed local
@@ -321,6 +322,40 @@ market selection.
 | P14 Invented session | P09, P13 | Replay a halt, early close, skipped setup, second opportunity and failed flattening. Prove exit priority, supervision, conserved cash and units and deterministic results apart from timing. Measure decision time before setting a target. |
 | P15 Historical replay | P05, P14 | Freeze the baseline. With separate access approval, audit 40 prespecified sessions toward 2015–2025 coverage. Retain delistings, halts, skips and nonfills. Distinguish unknown depth from observed nonfills. Keep news out of selection, training populations and labels. |
 | P16 Evaluation | P15 | Preregister cash, a frozen rule, matched controls and one challenger in independent books. Use equal constraints and accounting outcomes after all costs. Specify the success rule, time splits, embargoes and unseen confirmation. Retain every trial, idle days, drawdown, missed exits and latency stress. Show a cost reversal and an inconclusive result. |
+
+### Replay one Strategy decision
+
+Use [Strategy](../backend/engines/strategy/intraday.py) with the invented
+ETF windows from [P10](ENGINE-BOUNDARIES.md#replay-a-market-slot). These
+are synthetic prices even when an instrument uses a familiar ticker.
+
+1. Supply a replay book and UTC decision time, the latest exchange clock
+   and quote, and the final revision of each five-minute bar from the
+   session open. Keep this market evidence available for held positions
+   even if Scanner returns a wait. Supply all confirmed fills from a flat
+   opening. An empty tuple explicitly confirms no fills.
+2. For entries pass the current Research result, all new invalidations,
+   order and halt status, and fixed fictional funding, fees and minimums.
+   An empty tuple confirms no new invalidations. A new bar or correction
+   requires a new slot. A quote must follow the signal close and be at
+   most 15 seconds old. Allow strictly more than one hour before the ETF
+   close so the time exit could be evaluated during the session. This
+   cannot ensure a fill or a flat close.
+3. Call `decide(request)`. The unchanged planner filters breakouts before
+   timing sees them. Retain the resulting plan with each confirmed buy
+   delta. It binds the original quote, stop, target and planner inputs.
+   The indicated quantity is for Risk to check. No reservation or order
+   exists at this stage.
+4. Keep the first fill time until completely flat. While held, invalid
+   bars suppress only the trend signal. A working or uncertain order,
+   closed session or unusable quote still means wait. The confirmation
+   of the closing fill includes final reconciliation. Re-entry needs
+   five minutes from that confirmation, a later signal bar and a fresh
+   quote and plan.
+
+Run `.venv/bin/python -m pytest -q tests/test_intraday_strategy.py`.
+The tests use the real scanner and planner, including equality at the
+cost boundary, revised inputs, pending orders and exits after removal.
 
 ### First combined statement
 
