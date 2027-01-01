@@ -25,6 +25,25 @@ activates it. Commit messages and PR titles use Conventional Commits with a
 required lowercase scope, for example `chore(tooling): verify Git hooks`.
 Use standalone Commitlint for this repository's commit-message policy.
 
+## Place changes by responsibility
+
+Read the [backend guide](backend/AGENTS.md) before changing Python service
+code or its tests. Read the [frontend guide](frontend/AGENTS.md) before
+frontend work. Do this even when starting at the repository root.
+Use [engine ownership](docs/ENGINE-BOUNDARIES.md) to place each decision.
+
+- Put new engine behavior in `backend/engines/<domain>/`. Use the owning
+  engine's lowercase name. Name the module for the behavior it implements.
+- Add a package with its first behavior. Keep protected modules and
+  registered source paths in place. A folder change must preserve
+  experiment identity, trading authority and evidence.
+- Update affected imports, tests, commands and documentation in the
+  same change. State which public behavior the tests protect.
+- Keep shared rules here. Add a narrower guide only for a different
+  local constraint, test command or ownership boundary. Pair each project
+  guide with a sibling `CLAUDE.md` that imports `@AGENTS.md`. Keep shared
+  policy in the guide so both tools read the same rules.
+
 ## Frontend architecture rules
 
 `frontend/tests/boundaries.test.ts` enforces these rules; never add allowlist

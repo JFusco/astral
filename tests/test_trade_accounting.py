@@ -5,7 +5,7 @@ from decimal import Decimal as D, localcontext
 
 import pytest
 
-from backend.trade_accounting import (
+from backend.engines.accounting.trades import (
     Delivery, Event, Fee, Fill, Mark, Opening, Scope, Transfer, trade_statements,
 )
 

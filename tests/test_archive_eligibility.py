@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from backend import archive_eligibility as a
+from backend.engines.research import archive_eligibility as a
 
 AT = datetime(2025, 1, 3, 16, tzinfo=timezone.utc)
 HOUR = timedelta(hours=1)

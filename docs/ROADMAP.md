@@ -292,13 +292,16 @@ protected forward windows and existing server vetoes.
 
 ### Sequence and acceptance
 
-After P01, work on P02–P05 in parallel. The first combined statement needs
-P03, P04, P06 and P08. It can proceed independently of market selection.
+P02–P05 followed P01 in parallel. The separately approved
+[domain move](ENGINE-BOUNDARIES.md#offline-engine-modules) supersedes the
+original Scanner file location. It preserves all four contracts and the
+test paths in `tests/`. The first combined statement needs P03, P04, P06
+and P08. It can proceed independently of market selection.
 
 | PR | Requires | What the proof must show |
 | --- | --- | --- |
 | P01 Boundaries | Owner decision | Map decisions and corrections to ten owners. Document the shared record and the offline limits. |
-| P02 Scanner | P01 | Apply the separately reviewed contract in `backend/scanner.py` and `tests/test_scanner.py` only. Rank three invented IDs by relative volume, spread then ID. Test strict cutoffs, ordering, replacement, linked revisions, expiry, valid emptiness and gaps. Reject news and eligibility inputs. |
+| P02 Scanner | P01 | Apply the separately reviewed watchlist contract and keep `tests/test_scanner.py` as its public checks. Rank three invented IDs by relative volume, spread then ID. Test strict cutoffs, ordering, replacement, linked revisions, expiry, valid emptiness and gaps. Reject news and eligibility inputs. |
 | P03 Telemetry | P01 | Count retries and redeliveries correctly. Preserve usage, units, scope, delays, provenance and unknowns. Leave all five producers pinned by `activity_gap_report.py` and their hashes unchanged. |
 | P04 Trade accounting | P01 | Reuse v3 per-book first-in, first-out conventions. Reconcile partial fills, transfers, opening basis, fees and fresh marks. Count asset debits, cash charges and embedded costs once. Leave the saved audit unchanged. |
 | P05 Archive eligibility | P01 | Check synthetic market and separate news inventories before payload access. Require registration, rights, coverage, publication, availability and revision history. Exclude uncertain or protected lookbacks and outcome spans. |
