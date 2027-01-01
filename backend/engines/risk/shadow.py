@@ -4,6 +4,7 @@ The simulator sees an invented account snapshot, attributed holdings represented
 by synthetic historical fills, and the supplied outstanding orders. Only
 risk_payload is invoked. The temporary ledger never receives the candidate.
 """
+from dataclasses import replace
 from decimal import Context, Decimal, localcontext
 from hashlib import sha256
 from pathlib import Path
@@ -88,11 +89,33 @@ def _compare(account, decision, side, notional):
             store.close()
 
 
+def working_on(account, symbol):
+    """Resolve pending-order aliases exactly as the simulator does."""
+    from backend.engine import symbol_for
+
+    return any(symbol_for(order.symbol) == symbol for order in account.working)
+
+
+def check_exit(reserved, account, market, remaining):
+    """Recheck the existing sell intent without asking for a second signal."""
+    proposal = reserved.proposal
+    rules.require(reserved.side == 'sell' and market.scope == account.scope == proposal.scope
+                  and rules.exact(remaining) and remaining <= reserved.quantity,
+                  'Wrong pending exit')
+    decision = replace(proposal, quote=market.quote, at=market.at)
+    shadow = _compare(account, decision, 'sell', remaining * Decimal(market.quote.ask))
+    rules.require(shadow.allowed, shadow.reason)
+    rules.require(shadow.quantity == remaining and remaining >= account.minimum
+                  and 0 < shadow.limit <= Decimal(market.quote.bid)
+                  and not shadow.limit % account.scope.price_tick
+                  and not working_on(account, account.scope.symbol), 'Incompatible exit readback')
+
+
 class ReservationBook:
     """Single replay writer. No release on time, restart or presumed execution.
 
     Retain the same instance for the series. A local reservation has no
-    acknowledgement here, so another buy must wait for P13 reconciliation.
+    acknowledgement until Execution and Accounting reconcile the final total.
     No entry rule prevents a separately reconciled exit in another name.
     """
 
@@ -101,6 +124,8 @@ class ReservationBook:
         self._schedule = None
         self._series = None
         self._last = None
+        self._settled_at = None
+        self._cash_ceiling = None
 
     @property
     def reservations(self):
@@ -116,6 +141,9 @@ class ReservationBook:
                 series = (scope.run, scope.book, scope.session, scope.venue, scope.source, scope.feed)
                 if self._series not in (None, series) or self._last and cutoff < self._last:
                     raise ValueError('Different book or decreasing cutoff')
+                if self._settled_at and (cutoff <= self._settled_at
+                                         or account.observed_at < self._settled_at):
+                    raise ValueError('Need fresh evidence after settlement')
                 self._series, self._last = series, cutoff
                 side = 'buy' if decision.action == 'buy_candidate' else 'sell'
                 if scope.symbol in self._reservations:
@@ -135,9 +163,7 @@ class ReservationBook:
                 shadow = _compare(account, decision, side, notional)
                 if not shadow.allowed:
                     return rules.Result(cutoff, shadow.reason, shadow, None)
-                from backend.engine import symbol_for
-
-                if any(symbol_for(order.symbol) == scope.symbol for order in account.working):
+                if working_on(account, scope.symbol):
                     raise ValueError('Working order for this instrument')
                 if (shadow.quantity != quantity or quantity < account.minimum
                         or shadow.limit <= 0 or shadow.limit % scope.price_tick):
@@ -145,6 +171,8 @@ class ReservationBook:
                 if side == 'buy':
                     if self._reservations:
                         raise ValueError('An earlier reservation still needs reconciliation')
+                    if self._cash_ceiling is not None and account.cash > self._cash_ceiling:
+                        raise ValueError('Cash exceeds reconciled funds')
                     if shadow.limit != Decimal(decision.quote.bid):
                         raise ValueError('Unexpected entry limit')
                     if cost_error is not None:
@@ -163,4 +191,26 @@ class ReservationBook:
                 reason = str(error) if type(error) is ValueError else 'Invalid risk inputs'
                 return rules.Result(cutoff, reason, shadow, None)
             self._reservations[scope.symbol] = reservation
+            if rules.exact(account.cash, zero=True) and (side == 'buy' or self._cash_ceiling is None):
+                self._cash_ceiling = account.cash
             return rules.Result(cutoff, 'Reserved in replay', shadow, reservation)
+
+    def reconcile(self, reserved, terminal, deliveries, *, account, cutoff):
+        """Release only the exact retained reservation against a final venue report."""
+        symbol = reserved.proposal.scope.symbol
+        with localcontext(Context(prec=80)):
+            rules.require(self._reservations.get(symbol) is reserved and rules.utc(cutoff)
+                          and cutoff >= self._last, 'No matching active reservation')
+            statement = rules.verify_settlement(reserved, terminal, deliveries, account, cutoff)
+            rules.require(not working_on(account, symbol)
+                          and all(o.identifier != reserved.identifier for o in account.working),
+                          'Order still working')
+            # A stale cash readback must never fund the next buy. Unknown
+            # sale proceeds add no buying power and never prevent an exit.
+            change = statement.cash_change_usd
+            rules.require(reserved.side != 'buy' or change is not None, 'Unknown purchase cost')
+            if self._cash_ceiling is not None and change is not None:
+                self._cash_ceiling += change
+            self._last = self._settled_at = cutoff
+            del self._reservations[symbol]
+            return statement
