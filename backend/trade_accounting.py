@@ -307,23 +307,35 @@ def _fees(rows, cutoff, issues):
             raise ValueError('Asset debit exceeds acquisition')
         debits[row.event_id] = debit
         asset_costs.append(None if debit is None else debit * fill.price_usd)
-        included = _known_total(attached['included-usd'])
-        if (fill.net_cash_usd is not None and included is not None
-                and fill.net_cash_usd != gross - included):
-            issues.add('unreconciled_fill_cash')
-    if any(kind != 'standalone-usd' and key not in used for key, (kind, _) in charges.items()):
-        raise ValueError('Unassigned charge')
+        if fill.net_cash_usd is not None:
+            included = attached['included-usd']
+            cash_limit = gross - sum((amount for amount in included if amount is not None), ZERO)
+            if (fill.net_cash_usd > cash_limit
+                    or (None not in included and fill.net_cash_usd != cash_limit)):
+                issues.add('unreconciled_fill_cash')
+    unassigned = {kind for key, (kind, _) in charges.items()
+                  if kind != 'standalone-usd' and key not in used}
+    if unassigned:
+        issues.add('unassigned_charge')
 
     def dollars(treatment):
         return None if 'missing_fee_coverage' in issues else _known_total(totals[treatment])
 
     standalone, included = dollars('standalone-usd'), dollars('included-usd')
-    asset_cost = _known_total(asset_costs)
-    cash_fees = None if 'unreconciled_fill_cash' in issues else _known_total((standalone, included))
-    additional = None if issues else _known_total((cash_fees, asset_cost))
+    if 'asset-debit' in unassigned:
+        asset_quantity = asset_cost = None
+        debits = None
+    else:
+        asset_quantity = _known_total(debits.values())
+        asset_cost = _known_total(asset_costs)
+    if unassigned or 'unreconciled_fill_cash' in issues:
+        cash_fees = None
+    else:
+        cash_fees = _known_total((standalone, included))
+    additional = _known_total((cash_fees, asset_cost))
     status = 'unknown' if issues else 'estimated' if estimated else 'confirmed'
     fees = Fees(status, standalone, included, dollars('embedded-usd'),
-                _known_total(debits.values()), asset_cost, additional)
+                asset_quantity, asset_cost, additional)
     return fees, debits, None if cash_fees is None else gross_cash - cash_fees
 
 
@@ -336,6 +348,8 @@ def _fifo(rows, debits, issues):
     opening = openings[0]
     if len(openings) > 1 or any(r.at < opening.at and not isinstance(r.data, Mark) for r in rows):
         raise ValueError('Expected a single opening before all movements')
+    if debits is None or 'unreconciled_fill_cash' in issues:
+        return None, None, None
     lots, realized = deque(), ZERO
     if opening.data.quantity:
         lots.append((opening.data.quantity, opening.data.basis_per_unit_usd))
@@ -348,10 +362,12 @@ def _fifo(rows, debits, issues):
         elif not isinstance(data, Fill):
             continue
         elif data.side == 'buy':
-            if debits[row.event_id] is None:
+            debit = debits[row.event_id]
+            if debit is None:
                 issues.add('unknown_received_quantity')
-                return None, None, None
-            quantity, basis = data.quantity - debits[row.event_id], data.price_usd
+                lots.append((None, data.price_usd))
+                continue
+            quantity, basis = data.quantity - debit, data.price_usd
         else:
             quantity, basis = -data.quantity, None
         if quantity > 0:
@@ -361,6 +377,8 @@ def _fifo(rows, debits, issues):
                 issues.add('insufficient_same_book_inventory')
                 return None, None, None
             units, cost = lots.popleft()
+            if units is None:
+                return None, None, None
             take = min(-quantity, units)
             if isinstance(data, Fill):
                 if cost is None:
@@ -371,6 +389,8 @@ def _fifo(rows, debits, issues):
             if take < units:
                 lots.appendleft((units - take, cost))
             quantity += take
+    if any(qty is None for qty, _ in lots):
+        return realized, None, None
     basis = _known_total(None if cost is None else qty * cost for qty, cost in lots)
     if basis is None:
         issues.add('missing_open_basis')
@@ -383,19 +403,26 @@ def _statement(scope, rows, cutoff):
     flows = sum((r.data.amount for r in rows if isinstance(r.data, Transfer)
                  and r.data.unit == 'USD'), ZERO)
     realized, quantity, basis = _fifo(rows, debits, issues)
-    mark = next((row for row in reversed(rows) if isinstance(row.data, Mark)), None)
+    marks = [row for row in rows if isinstance(row.data, Mark)]
+    mark = marks[-1] if marks else None
     value = None
     if quantity == 0:
         value = ZERO
     elif quantity is not None:
         if mark is None:
             issues.add('missing_mark')
+        elif any(row.at == mark.at and (row.data, row.expires_at) != (mark.data, mark.expires_at)
+                 for row in marks):
+            issues.add('conflicting_marks')
         elif mark.expires_at <= cutoff:
             issues.add('expired_mark')
         else:
             value = quantity * mark.data.price_usd
     unrealized = None if value is None or basis is None else value - basis
-    net = None if issues else realized + unrealized - fees.additional_cost_usd
+    additional = fees.additional_cost_usd
+    net = None
+    if realized is not None and unrealized is not None and additional is not None:
+        net = realized + unrealized - additional
     return Statement(scope, cutoff, rows, flows, None if cash is None else cash + flows,
                      fees, realized, quantity, basis, mark.at if mark else None,
                      value, unrealized, net, tuple(sorted(issues)))

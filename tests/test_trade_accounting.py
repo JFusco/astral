@@ -164,26 +164,69 @@ def test_latest_observation_expiry_and_availability_control_valuation_but_flat_n
     assert flat.trading_net_usd == -4
 
 
+@pytest.mark.parametrize('price,expiry', [(D(201), 15), (D(101), 16)],
+                         ids=['different-price', 'different-expiry'])
+def test_conflicting_latest_marks_withhold_valuation_regardless_of_event_id(price, expiry):
+    for first_id, second_id in [('mark', 'quote'), ('quote', 'mark')]:
+        first = record(first_id, 5, MARK.event.data, expires=15)
+        second = record(second_id, 5, Mark(price), expires=expiry)
+        result = statement(OPEN, BUY, first, second)
+        assert result.mark_at == at(5)
+        assert 'conflicting_marks' in result.issues
+        assert result.marked_value_usd is result.unrealized_usd is result.trading_net_usd is None
+
+        matching = record('matching', 5, MARK.event.data, expires=15)
+        assert statement(OPEN, BUY, first, matching).trading_net_usd == 10
+        corrected = revise(second, 9, first.event.data, expires=15)
+        assert statement(OPEN, BUY, first, second, corrected, cutoff=9).trading_net_usd == 10
+        later = record('later', 6, Mark(D(103)), expires=15)
+        assert statement(OPEN, BUY, first, second, later).trading_net_usd == 30
+
+
 @pytest.mark.parametrize('status,amount,expiry,reason', [
     ('unknown', None, None, 'unknown_fee'),
     ('estimated', D('.50'), 10, 'expired_fee'),
 ])
-def test_unbounded_cash_fees_do_not_erase_known_gross_results(status, amount, expiry, reason):
-    fee = record('fee', 4, Fee('id', 'standalone-usd', amount, 'USD', status), expires=expiry)
-    result = statement(OPEN, BUY, SELL, MARK, fee)
+@pytest.mark.parametrize('treatment,component', [
+    ('standalone-usd', 'standalone_usd'), ('included-usd', 'included_usd'),
+])
+def test_unbounded_cash_fees_do_not_erase_known_gross_results(status, amount, expiry, reason,
+                                                             treatment, component):
+    fee = record('fee', 4, Fee('id', treatment, amount, 'USD', status), expires=expiry)
+    sell = record('sell', 4, replace(SELL.event.data, charge_ids=('id',)))
+    result = statement(OPEN, BUY, sell, MARK, fee)
     assert reason in result.issues
     assert (result.realized_usd, result.unrealized_usd) == (8, 6)
     assert result.fees.status == 'unknown'
-    assert result.fees.standalone_usd is result.cash_change_usd is result.trading_net_usd is None
+    assert getattr(result.fees, component) is None
+    assert result.fees.additional_cost_usd is result.cash_change_usd is result.trading_net_usd is None
+
+
+@pytest.mark.parametrize('status,amount,expiry,reason', [
+    ('unknown', None, None, 'unknown_fee'),
+    ('estimated', D('.50'), 10, 'expired_fee'),
+])
+def test_unavailable_embedded_fee_breakdown_preserves_net(status, amount, expiry, reason):
+    buy = record('buy', 1, replace(BUY.event.data, charge_ids=('spread',)))
+    fee = record('fee', 1, Fee('spread', 'embedded-usd', amount, 'USD', status), expires=expiry)
+    result = statement(OPEN, buy, MARK, fee)
+    assert reason in result.issues
+    assert result.fees.status == 'unknown'
+    assert result.fees.embedded_usd is None
+    assert result.fees.additional_cost_usd == 0
+    assert (result.cash_change_usd, result.marked_value_usd, result.trading_net_usd) == (-1000, 1010, 10)
 
 
 def test_unknown_debit_and_missing_fee_evidence_cannot_create_spendable_units():
     buy = record('buy', 1, replace(BUY.event.data, charge_ids=('fee',)))
     fee = record('fee', 1, Fee('fee', 'asset-debit', None, 'A', 'unknown'))
-    for records in [(buy,), (buy, fee), (record('x', 1, replace(BUY.event.data, charge_ids=None)),)]:
+    expired = record('fee', 1, replace(fee.event.data, amount=D('.01'), status='estimated'), expires=10)
+    no_charge_ids = record('x', 1, replace(BUY.event.data, charge_ids=None))
+    for records in [(buy,), (buy, fee), (buy, expired), (no_charge_ids,)]:
         result = statement(OPEN, *records, MARK)
         assert result.open_quantity is result.marked_value_usd is result.trading_net_usd is None
         assert result.fees.status == 'unknown'
+        assert result.fees.additional_cost_usd is None
         if 'missing_fee_coverage' in result.issues:
             assert result.fees.standalone_usd is result.fees.included_usd is None
             assert result.cash_change_usd is None
@@ -193,12 +236,58 @@ def test_unknown_debit_and_missing_fee_evidence_cannot_create_spendable_units():
     assert result.trading_net_usd == D('8.99')
 
 
+def test_fifo_keeps_realized_gains_until_a_disposal_reaches_an_unknown_lot():
+    uncertain_buy = record('later-buy', 6, Fill('later-entry', 'buy', D(1), D(101), ('fee',)))
+    known_buy = record('known-buy', 7, Fill('known-entry', 'buy', D(2), D(101), ()))
+    rows = [OPEN, BUY, SELL, MARK, uncertain_buy, known_buy]
+    result = statement(*rows)
+    assert result.realized_usd == 8
+    assert 'unknown_received_quantity' in result.issues
+    assert result.open_quantity is result.open_basis_usd is result.unrealized_usd is None
+    assert result.trading_net_usd is None
+
+    sell_six = record('later-sell', 8, replace(SELL.event.data, quantity=D(6)))
+    sell_seven = record('later-sell', 8, replace(SELL.event.data, quantity=D(7)))
+    assert statement(*rows, sell_six).realized_usd == 20
+    assert statement(*rows, sell_seven).realized_usd is None
+    assert statement(*rows, record('outgoing', 8, Transfer(D(-7), 'A'))).realized_usd is None
+
+
 def test_offsetting_fill_cash_errors_cannot_reconcile_at_statement_level():
     buy = record('buy', 1, replace(BUY.event.data, net_cash_usd=D('-1001')))
     sell = record('sell', 2, replace(SELL.event.data, net_cash_usd=D('409')))
     result = statement(OPEN, buy, sell, MARK)
     assert 'unreconciled_fill_cash' in result.issues
     assert result.cash_change_usd is result.trading_net_usd is None
+    assert result.realized_usd is result.open_quantity is result.open_basis_usd is result.unrealized_usd is None
+
+
+def test_disputed_sale_cash_withholds_gains_until_reconciled():
+    buy = record('buy', 1, replace(BUY.event.data, net_cash_usd=D(-1000)))
+    sale = record('sell', 4, replace(SELL.event.data, price_usd=D(1020), net_cash_usd=D(408)))
+    corrected = revise(sale, 9, replace(sale.event.data, net_cash_usd=D(4080)))
+    result = statement(OPEN, buy, sale, MARK, corrected, cutoff=8)
+    assert 'unreconciled_fill_cash' in result.issues
+    assert result.realized_usd is result.unrealized_usd is result.trading_net_usd is None
+    result = statement(OPEN, buy, sale, MARK, corrected)
+    assert (result.realized_usd, result.open_basis_usd, result.unrealized_usd) == (3680, 600, 6)
+    assert result.trading_net_usd == 3686
+
+
+@pytest.mark.parametrize('known_debit,reported_cash,realized', [
+    (False, D(409), None), (True, D(408), None), (True, D(406), D(8)),
+], ids=['above-gross', 'above-gross-less-known-debit', 'plausible-cash'])
+def test_incomplete_included_debits_bound_reported_cash(known_debit, reported_cash, realized):
+    fees = [record('unknown', 4, Fee('unknown', 'included-usd', None, 'USD', 'unknown'))]
+    if known_debit:
+        fees.append(record('known', 4, Fee('known', 'included-usd', D(1), 'USD', 'confirmed')))
+    charge_ids = tuple(f.event.data.charge_id for f in fees)
+    sell = record('sell', 4, replace(SELL.event.data, charge_ids=charge_ids, net_cash_usd=reported_cash))
+    result = statement(OPEN, BUY, sell, MARK, *fees)
+    assert ('unreconciled_fill_cash' in result.issues) == (realized is None)
+    assert 'unknown_fee' in result.issues
+    assert result.realized_usd == realized
+    assert result.fees.included_usd is result.cash_change_usd is result.trading_net_usd is None
 
 
 def test_decimal_arithmetic_is_exact_despite_the_callers_precision():
@@ -235,6 +324,41 @@ def test_an_asset_debit_cannot_be_shared_across_fills_or_exceed_its_acquisition(
         statement(OPEN, record('a', 1, fill), record('c', 3, replace(fee, amount=D('1.1'))))
 
 
+@pytest.mark.parametrize('treatment,unit,amount,net', [
+    ('asset-debit', 'A', D('.01'), D('8.99')),
+    ('included-usd', 'USD', D(1), D(9)),
+    ('embedded-usd', 'USD', D(1), D(10)),
+])
+def test_a_charge_known_before_its_fill_only_withholds_results_in_its_book(treatment, unit, amount, net):
+    other = replace(BOOK, book='other')
+    other_rows = [record('other-open', 0, OPEN.event.data, book=other),
+                  record('other-buy', 1, BUY.event.data, book=other),
+                  record('other-mark', 2, MARK.event.data, book=other, expires=15)]
+    buy = record('buy', 1, replace(BUY.event.data, charge_ids=('fee',)), known=3)
+    fee = record('fee', 1, Fee('fee', treatment, amount, unit, 'confirmed'), known=2)
+    mark = record('mark', 2, MARK.event.data, expires=15)
+    rows = [OPEN, buy, fee, mark, *other_rows]
+    pending, unaffected = trade_statements(rows, cutoff=at(2))
+    assert pending.scope == BOOK and unaffected.scope == other
+    assert 'unassigned_charge' in pending.issues
+    assert pending.cash_change_usd is pending.fees.additional_cost_usd is pending.trading_net_usd is None
+    if treatment == 'asset-debit':
+        assert pending.open_quantity is pending.open_basis_usd is pending.unrealized_usd is None
+    else:
+        assert (pending.open_quantity, pending.open_basis_usd, pending.unrealized_usd) == (0, 0, 0)
+    assert unaffected.trading_net_usd == 10
+
+    resolved, unaffected = trade_statements(rows, cutoff=at(3))
+    assert unaffected.trading_net_usd == 10
+    assert resolved.issues == ()
+    assert resolved.trading_net_usd == net
+    assert resolved.inputs == (OPEN.event, fee.event, buy.event, mark.event)
+
+    simultaneous_fee = record('fee', 1, fee.event.data, known=3)
+    simultaneous = statement(OPEN, buy, simultaneous_fee, mark, cutoff=3)
+    assert simultaneous == replace(resolved, inputs=(OPEN.event, buy.event, simultaneous_fee.event, mark.event))
+
+
 def test_a_conflicting_future_delivery_cannot_invalidate_an_earlier_view():
     future = record('buy', 1, replace(BUY.event.data, quantity=D(20)), known=12)
     assert statement(OPEN, BUY, MARK, future) == statement(OPEN, BUY, MARK)
@@ -249,7 +373,6 @@ def test_a_conflicting_future_delivery_cannot_invalidate_an_earlier_view():
     ([revise(FEE, 5, replace(FEE.event.data, charge_id='different'))], 'economic identity'),
     ([revise(FEE, 5, FEE.event.data), revise(FEE, 6, FEE.event.data, revision='fork')], 'revision chain'),
     ([revise(SELL, 6, SELL.event.data)], 'Missing original'),
-    ([record('new', 4, Fee('new', 'included-usd', D(1), 'USD', 'confirmed'))], 'Unassigned charge'),
     ([record('new', 4, MARK.event.data, book=replace(BOOK, feed='other'), expires=12)], 'scope'),
     ([replace(MARK, event=replace(MARK.event, version='unsupported'))], 'version'),
     ([replace(MARK, event=replace(MARK.event, known_at=at(4)))], 'occurrence'),
