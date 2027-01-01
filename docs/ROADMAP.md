@@ -148,8 +148,9 @@ enter the actual fill ledger or animations. See [PORTFOLIO-REPLAY.md](PORTFOLIO-
 Next acceptance work is authoritative fee and depth evidence, event coverage,
 validated venue execution assumptions and adequate prospective/holdout samples.
 Current zero-eligibility data cannot establish timing or selection skill. The
-second horizon and offline learning remain deferred until the first strategy's
-acceptance conditions are satisfied; no automatic promotion is available.
+[offline intraday study](#offline-intraday-study) can proceed separately.
+Connected second-horizon work still requires first-strategy acceptance.
+Automatic promotion remains prohibited.
 
 ## Gate implementation follow-up
 
@@ -273,10 +274,86 @@ gate, release no protected data and enable no background learning or accounting
 worker. Complete fee/cash-flow/basis adapters and a separately validated learning
 outcome contract remain follow-ups.
 
+## Offline intraday study
+
+On January 1, 2027 the owner approved the
+[ten responsibilities](ENGINE-BOUNDARIES.md#how-one-intraday-decision-works)
+and starting P01–P05. Offline intraday experiments and learning readiness may
+proceed alongside swing acceptance. This narrow exception to the October
+deferrals leaves connected intraday work and swing acceptance unchanged.
+P06–P16 describe later work. They grant no permission to start it.
+
+Use invented records and controlled business clocks through P14. The only
+performance exceptions in this plan are P09 and P14 measurements on fixed local
+fixtures with monotonic clocks. Separate source age and simulated delays from
+local elapsed time. Keep proofs outside startup, workers, operational storage,
+networks and broker paths. Preserve frozen sources, experiment hashes, both
+protected forward windows and existing server vetoes.
+
+### Sequence and acceptance
+
+After P01, work on P02–P05 in parallel. The first combined statement needs
+P03, P04, P06 and P08. It can proceed independently of market selection.
+
+| PR | Requires | What the proof must show |
+| --- | --- | --- |
+| P01 Boundaries | Owner decision | Map decisions and corrections to ten owners. Document the shared record and the offline limits. |
+| P02 Scanner | P01 | Apply the separately reviewed contract in `backend/scanner.py` and `tests/test_scanner.py` only. Rank three invented IDs by relative volume, spread then ID. Test strict cutoffs, ordering, replacement, linked revisions, expiry, valid emptiness and gaps. Reject news and eligibility inputs. |
+| P03 Telemetry | P01 | Count retries and redeliveries correctly. Preserve usage, units, scope, delays, provenance and unknowns. Leave all five producers pinned by `activity_gap_report.py` and their hashes unchanged. |
+| P04 Trade accounting | P01 | Reuse v3 per-book first-in, first-out conventions. Reconcile partial fills, transfers, opening basis, fees and fresh marks. Count asset debits, cash charges and embedded costs once. Leave the saved audit unchanged. |
+| P05 Archive eligibility | P01 | Check synthetic market and separate news inventories before payload access. Require registration, rights, coverage, publication, availability and revision history. Exclude uncertain or protected lookbacks and outcome spans. |
+| P06 Operating expenses | P03 | Match attempts to rates, bundles, overages, credits and invoices. Allocate recurring charges once across service dates including idle days. Keep budgets separate. Withhold unsupported conversions and incomplete totals. |
+| P07 Health | P03 | Translate receipts into allowlisted observations. Prove replay cannot refresh stale data or disclose account details. Exercise heartbeat loss, inactivity and recovery. |
+| P08 Combined statement | P04, P06 | Join by interval and knowledge cutoff. Replay corrections, duplicates and reordered events. Preserve prior statements. |
+| P09 Reporting | P07, P08 | Display a local read-only statement with cutoff, mark age, costs and revisions. Show invalidation, unknown Health and recovery. Target local receipt-to-display p95 below one second. |
+| P10 Market inputs | P02, P05 | Adapt invented windows to Scanner. Supply closed bars, calendars, quotes, size units and revisions. Test early closes, missing windows, ranking changes and independence from headlines. |
+| P11 Strategy | P10 | Apply the [entry and exit contract](ENGINE-BOUNDARIES.md#entry-and-exit-contract-for-p11-and-p12). Only in offline replay, substitute current list membership and expiry for reviewed picks. Require a fresh quote after bar close. Check session cutoff, expiry and fresh re-entry at least five minutes after confirmed flatness. |
+| P12 Risk | P11, P08 | Compare with unchanged `Engine.risk_payload` in shadow at an explicit cutoff on a disposable simulator ledger. Match or tighten sizing, full-value and sleeve caps, cash buffer, minimums and halts. Reject stale quotes, duplicate reservations, unbounded marginal costs or failed planner checks. |
+| P13 Execution simulation | P12, P04 | Revalidate list version, proposal and eligibility at dispatch and before filling. Model later executable quotes, one-use depth, limits, gaps and partials. Unknown size units prevent fills. Reconcile cancellation races and late fills without overselling or releasing reserves early. |
+| P14 Invented session | P09, P13 | Replay a halt, early close, skipped setup, second opportunity and failed flattening. Prove exit priority, supervision, conserved cash and units and deterministic results apart from timing. Measure decision time before setting a target. |
+| P15 Historical replay | P05, P14 | Freeze the baseline. With separate access approval, audit 40 prespecified sessions toward 2015–2025 coverage. Retain delistings, halts, skips and nonfills. Distinguish unknown depth from observed nonfills. Keep news out of selection, training populations and labels. |
+| P16 Evaluation | P15 | Preregister cash, a frozen rule, matched controls and one challenger in independent books. Use equal constraints and accounting outcomes after all costs. Specify the success rule, time splits, embargoes and unseen confirmation. Retain every trial, idle days, drawdown, missed exits and latency stress. Show a cost reversal and an inconclusive result. |
+
+### First combined statement
+
+The P08 fixture buys ten units at $100 and sells four at $102. A mark of $101
+on the other six gives $8 realized and $6 open before costs. Report trading net
+separately from operating spend and external cash flows.
+
+| Revision | Trading fees | Trading net including open gain | Plan allocation | Overage | Combined hypothetical result |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Estimated | $1.40 | $12.60 | $1.00 | $0.50 | $11.10 |
+| Posted fees and overage | $1.50 | $12.50 | $1.00 | $0.65 | $10.85 |
+
+Replace estimates by identity and retain any remaining estimate labels.
+Never subtract spread or slippage already in fills. Missing basis, stale marks
+or unbounded fees withhold affected amounts. Open gains can change. Keep paper
+results separate from real cash and exclude deposits from earnings.
+
+### Limits on migration
+
+The existing paper path remains authoritative. Only the browser's accepted
+`/api/state` read can meet its action prerequisite. Preserve current reviewed
+picks, article, calendar and provider checks, including Alpaca strategy blocks.
+The existing one-unit timing replay cannot establish funding, depth or partial
+fills. Never substitute a fictional instrument for actual feasibility evidence.
+
+- Keep G3-v1 unresolved. [G3-v2](ACCOUNTING-ROLLOUT.md#complete-g3-v2-before-requesting-g4)
+  defines a separate qualification procedure. Preserve pinned checkouts and
+  evidence bindings. Fixtures cannot establish current account results.
+- Require separately approved migrations with parity and rollback evidence.
+  Start with read-only consumers. Before any writer change resolve sell retry
+  and residual inventory issues. Preserve identity, locks, reconciliation,
+  protective handling and a single writer. Stop new risk before writer rollback.
+- Archive access, paid calls, training, promotion and operational activation
+  require separate decisions. No live trading. Revert isolated proofs in
+  reverse dependency order and retain the original evidence.
+
 ## Deferred until the current proofs are useful
 
 User direction, October 25, 2026: this phase is for proving the behavior and
-platform choices. Do not start the following work now:
+platform choices. The January offline study carves out two local timing tests.
+The remaining work stays deferred.
 
 - Clean up and harden the code for production readiness after the proof scope
   and retained evidence establish what should ship.
@@ -316,12 +393,12 @@ recorded scope for a subsequent proof, not a completed accounting system.
 No subscription access, paid provider call, tax calculation, financial record
 mutation, accounting repair or report delivery is authorized by this note alone.
 
-## October 25 engine responsibilities — pending agreement
+## October 25 engine responsibilities
 
 The requested non-LEAN next proof combines offline data/outcome evaluation and
 model-research quality evaluation. The user also requested agreement on the
 boundaries before learning implementation. See [ENGINE-BOUNDARIES.md](ENGINE-BOUNDARIES.md)
-for the draft responsibilities, authority limits and acceptance check.
+for the agreed responsibilities, authority limits and acceptance check.
 
 Accounting is now a distinct requested responsibility: telemetry records raw
 operational usage and receipts; accounting owns reconciled trading P&L, cash
@@ -330,5 +407,4 @@ the earlier telemetry financial follow-up without claiming a completed engine.
 
 The offline evaluation foundation can be prepared independently of LEAN and
 strategy profitability. Training/tuning, frozen-holdout reuse, automatic strategy
-changes and promotion remain outside this first proof. No evaluator has been
-enabled by this draft; settle the boundaries before implementing it.
+changes and promotion remain outside this first proof. The on-demand audit remains separate from training.
