@@ -242,6 +242,12 @@ def _latest(postings):
                 or prior and (row.known_at <= prior.known_at or row.currency != prior.currency)):
             raise ValueError('Broken posting revision chain')
         history[row.credit_id] = row
+    for charge, history in latest.items():
+        bill = history.get(None)
+        if bill is not None:
+            for credit_id in bill.included_credits:
+                if owners.setdefault(credit_id, charge) != charge:
+                    raise ValueError('Credit claimed by multiple charges')
     return latest
 
 
@@ -275,11 +281,11 @@ def _match(deliveries, coverage, schedule, cutoff, issues):
     for delivery in deliveries:
         attempt = delivery.attempt
         day, counter = attempt.finished_at.date(), attempt.counter
-        if day >= cutoff.date():
-            continue
         key = attempt.scope, attempt.attempt_id
         if (day in manifests or key in declared) and declared.get(key) != day:
             raise ValueError('Attempt outside declared coverage')
+        if day >= cutoff.date():
+            continue
         seen[day].add(key)
         plan = schedule.get((day, counter.provider_id, counter.service_id, counter.plan_version))
         if plan is None:
@@ -303,21 +309,19 @@ def _meter(deliveries, rate, remaining, issues):
         included = overage = None
         if rate is None:
             issues.add('missing_rate')
-        elif row.outcome in rate.free:
+        elif row.outcome in rate.free or (row.outcome in rate.billable and row.units == 0):
             included = overage = 0
-        elif row.outcome not in rate.billable:
-            issues.add('unknown_billability')
-            remaining = None
-        elif row.units is None:
-            issues.add('unknown_units')
-            remaining = None
+        elif row.outcome not in rate.billable or row.units is None:
+            issues.add('unknown_units' if row.outcome in rate.billable else 'unknown_billability')
+            if remaining != 0:
+                remaining = None
         elif remaining is not None:
             included = min(remaining, row.units)
             remaining -= included
             overage = row.units - included
         allocations.append(Allocation(delivery, included, overage))
     cents = None
-    if remaining is not None and rate is not None:
+    if rate is not None and all(a.overage is not None for a in allocations):
         units = sum(a.overage for a in allocations)
         if units and rate.per_unit is None:
             issues.add('missing_rate')
@@ -337,7 +341,8 @@ def _lines(charge, day, currency, estimate, evidence, cutoff, issues, allocation
     included = bill.included_credits if bill else frozenset()
     missing = included - evidence.keys()
     credits = [evidence[key] for key in included - missing]
-    stale = any(credit.known_at > bill.known_at for credit in credits)
+    stale = any(credit.previous_revision_id is not None and credit.known_at > bill.known_at
+                for credit in credits)
     uncertain_net = missing or stale or any(
         _expired(credit, cutoff) or credit.currency != bill.currency for credit in credits)
     if missing:
@@ -375,18 +380,27 @@ def _price(schedule, groups, gaps, evidence, cutoff, issues):
         yield from _lines(fixed, day, plan.currency, None if stale else plan.fixed_cents,
                           evidence.get(fixed, {}), cutoff, issues)
         rates = {rate.unit: rate for rate in plan.rates}
-        if day in gaps or stale:
-            # Missing attempts may already have consumed any of these allowances.
-            for unit in rates:
-                remaining[plan.plan_id, unit] = None
+        can_estimate = day not in gaps and not stale
+        if not can_estimate:
+            # Missing attempts may have consumed any remaining allowance.
+            for unit, rate in rates.items():
+                pool = plan.plan_id, unit
+                if remaining.get(pool, rate.included) != 0:
+                    remaining[pool] = None
         for unit, deliveries in sorted(groups[plan.plan_id, day].items()):
             charge = Charge(plan.plan_id, day, day + DAY, unit)
             pool = plan.plan_id, unit
             rate = rates.get(unit)
             balance = remaining.get(pool, rate.included if rate else None)
-            allocations, remaining[pool], cents = _meter(deliveries, rate, balance, issues)
-            yield from _lines(charge, day, plan.currency, cents, evidence.get(charge, {}),
-                              cutoff, issues, allocations)
+            charge_postings = evidence.get(charge, {})
+            meter_issues = set()
+            allocations, remaining[pool], cents = _meter(deliveries, rate, balance, meter_issues)
+            if None not in charge_postings:
+                if can_estimate and cents is None and not meter_issues:
+                    meter_issues.add('unknown_allowance')
+                issues.update(meter_issues)
+            yield from _lines(charge, day, plan.currency, cents if can_estimate else None,
+                              charge_postings, cutoff, issues, allocations)
 
 
 def operating_expenses(rows, *, plans, coverage, cutoff, postings=(), budgets=(), currency='USD'):

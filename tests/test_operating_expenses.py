@@ -110,6 +110,14 @@ def test_next_period_resets_allowance_at_finish_midnight_and_open_dates_do_not_a
     assert daily(next_day, 3)[1].allocations[0].included == 10
 
 
+def test_a_visible_open_date_attempt_can_contradict_closed_coverage():
+    open_attempt = receipt(day=3)
+    before = report(open_attempt, cutoff=at(3, 2))
+    assert 'incomplete_coverage' in before.issues and before.total_cents is None
+    with pytest.raises(ValueError, match='Attempt outside declared coverage'):
+        report(open_attempt, cutoff=at(3, 3))
+
+
 def test_daily_roadmap_overage_is_replaced_and_only_fully_posted_spend_is_actual():
     early = report(receipt())
     assert early == report(receipt(), postings=[OVERAGE])
@@ -131,6 +139,51 @@ def test_daily_roadmap_overage_is_replaced_and_only_fully_posted_spend_is_actual
     assert corrected.actual_cents == 300
     line = daily(corrected, 1)[1]
     assert line.charge == METER and line.posting == zero and line.amount_cents == 0
+
+
+@pytest.mark.parametrize('row,rate,reason', [
+    (receipt(), replace(RATE, per_unit=None), 'missing_rate'),
+    (receipt(units=None), RATE, 'unknown_units'),
+    (receipt(), replace(RATE, billable=frozenset({'timeout'})), 'unknown_billability'),
+], ids=['missing-price', 'unmeasured', 'unclassified'])
+def test_a_bill_settles_its_charge_when_metering_cannot_price_it(row, rate, reason):
+    plan = replace(PLAN, rates=(rate,))
+    unbilled = report(row, plans=[plan], postings=[FIXED], cutoff=at(4))
+    assert unbilled.issues == (reason,) and unbilled.total_cents is None
+    billed = report(row, plans=[plan], postings=[FIXED, OVERAGE], cutoff=at(4))
+    assert billed.issues == () and billed.actual_cents == billed.total_cents == 365
+
+
+@pytest.mark.parametrize('units,outcome,reason', [
+    (20, 'timeout', 'unknown_allowance'),
+    (None, 'timeout', 'unknown_units'),
+    (0, 'cancelled', 'unknown_billability'),
+], ids=['positive', 'unmeasured', 'unclassified-zero'])
+def test_a_bill_for_unmeasured_usage_leaves_later_uncertain_cost_unknown(units, outcome, reason):
+    coverage = (manifest(0, (A, 1)), manifest(1, (A, 2)), manifest(2))
+    bill = replace(OVERAGE, charge=replace(METER, start=at(0).date(), end=at(1).date()))
+    result = report(receipt(0, units=None), receipt(attempt=2, units=units, outcome=outcome),
+                    coverage=coverage, postings=[FIXED, bill], cutoff=at(4))
+    assert daily(result, 0)[1].amount_cents == 65
+    assert daily(result, 1)[1].amount_cents is None
+    assert result.issues == (reason,) and result.total_cents is None
+
+
+def test_billable_zero_units_are_estimated_without_restoring_unknown_allowance():
+    coverage = (manifest(0, (A, 1)), manifest(1, (A, 2)))
+    bill = replace(OVERAGE, charge=replace(METER, start=at(0).date(), end=at(1).date()))
+    rows = (receipt(0, units=None), receipt(attempt=2, units=0, outcome='timeout'))
+    result = report(*rows, coverage=(*coverage, manifest(2)), postings=[FIXED, bill], cutoff=at(4))
+    assert result.total_cents == 365 and result.actual_cents is None and result.issues == ()
+    line = daily(result, 1)[1]
+    assert line.amount_cents == 0 and line.status == 'estimated'
+    allocation, = line.allocations
+    assert allocation.included == allocation.overage == 0
+
+    later = report(*rows, receipt(2, attempt=3), coverage=(*coverage, manifest(2, (A, 3))),
+                   postings=[FIXED, bill], cutoff=at(4))
+    assert daily(later, 2)[1].amount_cents is None
+    assert later.issues == ('unknown_allowance',) and later.total_cents is None
 
 
 def test_credit_is_deducted_once_from_a_gross_bill_and_retained_inside_a_net_bill():
@@ -166,19 +219,25 @@ def test_an_unusable_included_credit_cannot_confirm_the_net_charge(change, reaso
     assert reason in result.issues and result.total_cents is result.actual_cents is None
 
 
-def test_a_revised_credit_needs_a_refreshed_net_bill():
-    credit = replace(OVERAGE, revision_id=12, credit_id=37, amount_cents=15)
+@pytest.mark.parametrize('credit_day', [4, 5], ids=['same-day', 'late-original'])
+def test_a_revised_credit_needs_a_refreshed_net_bill(credit_day):
+    credit = replace(OVERAGE, revision_id=12, credit_id=37, amount_cents=15,
+                     known_at=at(credit_day))
     net = replace(OVERAGE, amount_cents=50, included_credits=frozenset({37}))
-    revised = replace(credit, revision_id=13, previous_revision_id=12, known_at=at(5),
+    revised = replace(credit, revision_id=13, previous_revision_id=12, known_at=at(6),
                       amount_cents=10)
-    refreshed = replace(net, revision_id=14, previous_revision_id=11, known_at=at(6),
+    refreshed = replace(net, revision_id=14, previous_revision_id=11, known_at=at(7),
                         amount_cents=55)
     rows = [FIXED, credit, net, revised, refreshed]
-    assert report(receipt(), postings=rows, cutoff=at(4)).actual_cents == 350
-    stale = report(receipt(), postings=rows, cutoff=at(5))
+    if credit_day == 5:
+        missing = report(receipt(), postings=rows, cutoff=at(4))
+        assert missing.issues == ('missing_credit',) and missing.total_cents is None
+    settled = report(receipt(), postings=rows, cutoff=at(credit_day))
+    assert settled.issues == () and settled.actual_cents == 350
+    stale = report(receipt(), postings=rows, cutoff=at(6))
     assert 'stale_net_posting' in stale.issues and stale.total_cents is stale.actual_cents is None
     assert daily(stale, 1)[1].amount_cents is None
-    assert report(receipt(), postings=rows, cutoff=at(6)).actual_cents == 355
+    assert report(receipt(), postings=rows, cutoff=at(7)).actual_cents == 355
 
 
 def test_unmapped_period_bills_cannot_replace_a_daily_estimate_or_support_a_total():
@@ -236,6 +295,23 @@ def test_unmeasured_billable_units_withhold_that_allowance_but_keep_other_costs(
         (None, 100), ('input_tokens', None), ('requests', 100)]
 
 
+@pytest.mark.parametrize('included, outcome, overage, cents', [
+    (0, 'completed', 20, 100),
+    (10, 'cached', 0, 0),
+], ids=['zero-allowance', 'free-outcome'])
+def test_unmeasured_usage_preserves_independent_costs_for_later_dates(included, outcome, overage, cents):
+    plan = replace(PLAN, rates=(replace(RATE, included=included),))
+    coverage = (manifest(0, (A, 1)), manifest(1, (A, 2)), manifest(2))
+    result = report(receipt(0, units=None), receipt(attempt=2, outcome=outcome),
+                    plans=[plan], coverage=coverage)
+    assert 'unknown_units' in result.issues and result.total_cents is None
+    assert daily(result, 0)[1].amount_cents is None
+    line = daily(result, 1)[1]
+    assert line.status == 'estimated' and line.amount_cents == cents
+    allocation, = line.allocations
+    assert (allocation.included, allocation.overage) == (0, overage)
+
+
 def test_daily_unit_rounding_is_exact_even_at_low_decimal_precision():
     rate = replace(RATE, per_unit=Decimal('0.0025'), included=0)
     coverage = (manifest(0, (A, 1)), manifest(1, (B, 1), (A, 2), (A, 3)), manifest(2))
@@ -263,6 +339,18 @@ def test_incomplete_evidence_never_silently_becomes_zero(options, reason):
     assert reason in result.issues and result.total_cents is result.actual_cents is None
 
 
+@pytest.mark.parametrize('included,cents,status,issues', [
+    (0, 100, 'estimated', ('incomplete_coverage',)),
+    (10, None, 'unknown', ('incomplete_coverage', 'unknown_allowance')),
+], ids=['zero-allowance', 'positive-allowance'])
+def test_missing_earlier_inventory_preserves_a_cost_with_zero_allowance(included, cents, status, issues):
+    plan = replace(PLAN, rates=(replace(RATE, included=included),))
+    result = report(receipt(), plans=[plan], coverage=ACTIVE[1:])
+    line = daily(result, 1)[1]
+    assert (line.amount_cents, line.status) == (cents, status)
+    assert result.issues == issues and result.total_cents is result.actual_cents is None
+
+
 @pytest.mark.parametrize('other', [
     replace(OVERAGE, amount_cents=0),
     replace(OVERAGE, revision_id=12),
@@ -281,6 +369,22 @@ def test_a_credit_identity_cannot_be_reapplied_to_a_different_charge():
     credit = replace(FIXED, credit_id=3)
     with pytest.raises(ValueError, match='Credit'):
         report(receipt(), postings=[credit, replace(OVERAGE, credit_id=3)], cutoff=at(4))
+
+
+def test_a_prepaid_net_bill_cannot_claim_another_charges_credit():
+    renewal = replace(PLAN, plan_id=2, start=PLAN.end, end=at(6).date())
+    credit = replace(FIXED, revision_id=12, credit_id=37, amount_cents=15, known_at=at(2))
+    net = replace(FIXED, charge=renewal.fixed_charge, revision_id=13, amount_cents=285,
+                  included_credits=frozenset({37}), known_at=at(3, 1))
+    corrected = replace(net, revision_id=14, previous_revision_id=13, amount_cents=300,
+                        included_credits=frozenset(), known_at=at(3, 2))
+    postings = [FIXED, credit, net, corrected]
+    options = dict(plans=[PLAN, renewal], coverage=IDLE)
+    assert report(postings=postings, **options).actual_cents == 285
+    for ordered in (postings, list(reversed(postings))):
+        with pytest.raises(ValueError, match='Credit'):
+            report(postings=ordered, cutoff=at(3, 1), **options)
+    assert report(postings=postings, cutoff=at(3, 2), **options).actual_cents == 285
 
 
 @pytest.mark.parametrize('row,options', [
