@@ -6,7 +6,7 @@ from random import Random
 
 import pytest
 
-from backend.scanner import (
+from backend.engines.scanner.watchlist import (
     Bar, Calendar, Clock, Metadata, Policy, Quote, Retry, Session, Snapshot,
     Status, Universe, Wait, is_member, scan,
 )

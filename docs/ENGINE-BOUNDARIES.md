@@ -69,6 +69,18 @@ flowchart LR
   Learning -.->|offline findings| Reporting
 ```
 
+### Offline engine modules
+
+These four modules run on invented records. They have no role in service
+startup, paper orders or access to historical data.
+
+| Owner | Module under `backend/engines/` | Public behavior |
+| --- | --- | --- |
+| Scanner | [scanner/watchlist.py](../backend/engines/scanner/watchlist.py) | Rank a market-only watchlist and explain gaps and expiry. |
+| Telemetry | [telemetry/usage.py](../backend/engines/telemetry/usage.py) | Measure attempts and delays without double-counting deliveries. |
+| Accounting | [accounting/trades.py](../backend/engines/accounting/trades.py) | Reconcile fills, fees and marks for each book. |
+| Research | [research/archive_eligibility.py](../backend/engines/research/archive_eligibility.py) | Check market and news inventories separately before reading any payload. |
+
 ### Records and corrections
 
 Each producer publishes a typed, versioned result. Readers reject unknown

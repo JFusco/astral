@@ -7,8 +7,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 
-from .learning_engine import protected_windows, timestamp
-from .learning_readiness import BASE, PINS, utc
+from backend.learning_engine import protected_windows, timestamp
+from backend.learning_readiness import BASE, PINS, utc
 
 Span = tuple[datetime, datetime]
 RIGHTS = {'market': 'market-replay', 'news': 'news-context'}

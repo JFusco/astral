@@ -3,7 +3,7 @@ from itertools import permutations
 
 import pytest
 
-from backend.usage_receipts import VERSION, summarize
+from backend.engines.telemetry.usage import VERSION, summarize
 
 START = datetime(2025, 2, 3, 15, tzinfo=timezone.utc)
 TICK = timedelta(microseconds=1)
