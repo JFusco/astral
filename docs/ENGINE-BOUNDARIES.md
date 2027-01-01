@@ -200,6 +200,51 @@ For all baselines and challengers in P11–P16, preserve the current entry cost
   `sell_candidate` when timing permits. Later partials cannot reset the one-hour
   clock. Test all exits after removal from the list.
 
+### Compare a reservation in offline replay
+
+P12 consumes the [Strategy decision](ROADMAP.md#replay-one-strategy-decision)
+and an independent current request at the same UTC cutoff. Use an invented
+intraday book, the ETF identifiers understood by the simulator and fictional
+share prices. Keep each book in one process with one writer.
+
+1. Supply the complete current account readback, including holdings, marks,
+   outstanding orders, quantity increments and the fee assumption. Include
+   any partial amount still missing from reconciled holdings in the working
+   quantity. Missing or conflicting records cannot create a reservation.
+2. Give [Accounting](../backend/engines/accounting/marginal.py) the study's
+   declared ceiling for all requests over entry, retries and exit that day.
+   The proof covers one dedicated USD plan with a single request meter. It
+   uses the P08 book and plan inventory and a P06 rate known at the cutoff.
+   The ceiling and plan must cover the rest of the UTC day. The book pins
+   the first valid schedule even if the incremental cost vetoes the entry.
+   A closed-day statement alone cannot prove a current bound. Assume every
+   request is billable and no allowance remains. Bound the change between
+   rounded daily bills, including half-cent ties. Subscription spend remains
+   in the daily statement. The planner already accounts for trading fees.
+3. Call `ReservationBook.assess` in the
+   [offline comparison](../backend/engines/risk/shadow.py). The proposed
+   share quantity must be exact. A temporary simulator ledger reproduces the
+   readback and becomes read-only before the unchanged server evaluates
+   `risk_payload(shadow=True, as_of=...)`. A buy uses the patient bid limit,
+   with the ask reserved for valuation. An exit uses the bounded sell limit.
+   A veto or different quantity ends the comparison.
+4. For entries [Risk](../backend/engines/risk/reservations.py) reruns the
+   original planner, checks the proposed size, then applies a separate test
+   to the whole quantity. Subtract the incremental cost ceiling from net
+   reward and add it to stress loss. Reward must still be positive and at
+   least that loss. Reserve full value, including outstanding buys, the
+   larger of the cash buffer or entry fee, and incremental costs. A missing
+   price blocks entry. An exit needs reconciled holdings and valid current
+   execution evidence, independent of the entry cost checks.
+5. Retain the same reservation book and all inputs. There is no submission,
+   acknowledgement or assumed fill. An outstanding local reservation blocks
+   another buy until reconciliation. No timer releases it. P13 owns the
+   later execution and reconciliation work.
+
+Run `.venv/bin/python -m pytest -q tests/test_intraday_risk.py tests/test_marginal_costs.py`
+to compare actual simulator vetoes, tighter cost decisions and held exits.
+These checks confer no broker authority or evidence of investment performance.
+
 The [paper account ownership guard](EXECUTOR-OWNERSHIP.md) protects the common
 broker write path across different local databases. It coordinates one verified
 paper account for the same OS user and host; read-only observers remain allowed.

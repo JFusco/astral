@@ -1,0 +1,159 @@
+"""Disposable simulator comparison for P12. No startup, broker or order writes.
+
+The simulator sees an invented account snapshot, attributed holdings represented
+by synthetic historical fills, and the supplied outstanding orders. Only
+risk_payload is invoked. The temporary ledger never receives the candidate.
+"""
+from decimal import Context, Decimal, localcontext
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from backend.engines.risk import reservations as rules
+
+_BAD = (ValueError, TypeError, AttributeError, ArithmeticError, KeyError, IndexError)
+
+
+def _seed(store, account, decision):
+    from backend.store import dumps
+
+    stamp = account.observed_at.isoformat()
+    scope, quote = account.scope, decision.quote
+    balances = dict(cash=str(account.cash), equity=str(account.equity),
+                    trading_blocked=account.trading_blocked, account_blocked=account.account_blocked,
+                    trade_suspended_by_user=account.trade_suspended_by_user,
+                    status='ACTIVE' if account.active else 'BLOCKED')
+    positions = [dict(symbol=h.symbol, qty=str(h.quantity), market_value=str(h.market_value),
+                      cost_basis=str(h.cost_basis)) for h in account.holdings]
+    store.put('account_snapshot', dict(at=stamp, account=balances, positions=positions,
+                                       clock=dict(is_open=account.session_open)))
+    store.put('assets', {scope.symbol: dict(at=account.metadata_at.isoformat(), type='etf',
+              broker_symbol=scope.symbol, tradable=account.tradable, minimum=str(account.minimum),
+              increment=str(scope.quantity_step), price_increment=str(scope.price_tick))})
+    quotes = {row.symbol: dict(ask=str(row.ask) if row.ask is not None else None, at=stamp)
+              for row in (*account.holdings, *account.working)}
+    quotes[scope.symbol] = dict(at=quote.event_at.isoformat(), bid=str(quote.bid), ask=str(quote.ask))
+    store.put('quotes', quotes)
+    store.put('risk_marks', dict(day_equity=str(account.day_equity), highwater=str(account.highwater)))
+    store.put('halted', account.halted)
+    store.put('risk_latch', account.latched)
+
+    def seed_order(key, book, payload, status):
+        request = dict(intent=dict(strategy_id=book), payload=payload)
+        store.db.execute('INSERT INTO orders VALUES(?,?,?,?,0,0,?,?)',
+                         (key, dumps(request), dumps(payload), status, stamp, stamp))
+
+    for holding in account.holdings:
+        for owner, qty in (('intraday', holding.intraday), ('manual', holding.quantity - holding.intraday)):
+            if qty:
+                key = f'holding-{holding.symbol}-{owner}'
+                seed_order(key, owner, dict(symbol=holding.symbol, side='buy'), 'filled')
+                fill = dict(client_id=key, symbol=holding.symbol, quantity=str(qty), side='buy', at=stamp)
+                store.db.execute('INSERT INTO fills VALUES(?,?,?,?)', (key, key, stamp, dumps(fill)))
+    for order in account.working:
+        payload = dict(symbol=order.symbol, side=order.side, qty=str(order.quantity), filled_qty='0',
+                       type='market' if order.limit is None else 'limit',
+                       limit_price=str(order.limit) if order.limit is not None else None)
+        seed_order('working-' + order.identifier, order.book, payload, order.status)
+
+
+def _compare(account, decision, side, notional):
+    # Lazy imports keep the pure checks independent of the service modules.
+    from backend.config import Settings
+    from backend.engine import Engine, RuleViolation
+    from backend.store import Store
+
+    with TemporaryDirectory(prefix='astral-shadow-') as directory:
+        config = Settings(mode='simulator', db_path=Path(directory) / 'study.sqlite')
+        store = Store(config.db_path, config.mode)
+        try:
+            _seed(store, account, decision)
+            engine = Engine(config, store, broker=object())
+            engine.connected = account.connected
+            intent = dict(client_order_id='synthetic-comparison', symbol=account.scope.symbol,
+                          side=side, execution='patient' if side == 'buy' else 'bounded',
+                          notional=str(notional), strategy_id='intraday')
+            store.db.execute('PRAGMA query_only=ON')
+            try:
+                with localcontext(Context(prec=28)):
+                    result = engine.risk_payload(intent, shadow=True, as_of=decision.at.isoformat())
+            except RuleViolation as veto:
+                return rules.Shadow(False, str(veto))
+            if (result['type'] != 'limit' or result['symbol'] != account.scope.symbol
+                    or result['side'] != side):
+                return rules.Shadow(False, 'Incompatible simulator response')
+            return rules.Shadow(True, 'Simulator accepted', Decimal(result['qty']),
+                                Decimal(result['limit_price']))
+        finally:
+            store.close()
+
+
+class ReservationBook:
+    """Single replay writer. No release on time, restart or presumed execution.
+
+    Retain the same instance for the series. A local reservation has no
+    acknowledgement here, so another buy must wait for P13 reconciliation.
+    No entry rule prevents a separately reconciled exit in another name.
+    """
+
+    def __init__(self):
+        self._reservations = {}
+        self._schedule = None
+        self._series = None
+        self._last = None
+
+    @property
+    def reservations(self):
+        return tuple(self._reservations.values())
+
+    def assess(self, request, proposal, *, cutoff, account, quantity, ceiling=None, plans=()):
+        """Admit an exact number of shares or veto. Never submit or assume a fill."""
+        shadow = None
+        with localcontext(Context(prec=80)):
+            try:
+                decision = rules.validate(request, proposal, account, cutoff, quantity)
+                scope = decision.scope
+                series = (scope.run, scope.book, scope.session, scope.venue, scope.source, scope.feed)
+                if self._series not in (None, series) or self._last and cutoff < self._last:
+                    raise ValueError('Different book or decreasing cutoff')
+                self._series, self._last = series, cutoff
+                side = 'buy' if decision.action == 'buy_candidate' else 'sell'
+                if scope.symbol in self._reservations:
+                    raise ValueError('Duplicate or unreconciled reservation')
+                notional = quantity * Decimal(decision.quote.ask)
+                shadow = _compare(account, decision, side, notional)
+                if not shadow.allowed:
+                    return rules.Result(cutoff, shadow.reason, shadow, None)
+                if any(order.symbol == scope.symbol for order in account.working):
+                    raise ValueError('Working order for this instrument')
+                if (shadow.quantity != quantity or quantity < account.minimum
+                        or shadow.limit <= 0 or shadow.limit % scope.price_tick):
+                    raise ValueError('Simulator size or limit mismatch')
+                bound = None
+                if side == 'buy':
+                    if self._reservations:
+                        raise ValueError('An earlier reservation still needs reconciliation')
+                    if shadow.limit != Decimal(decision.quote.bid):
+                        raise ValueError('Unexpected entry limit')
+                    bound = rules.current_cost(decision, ceiling, plans)
+                    # A failed entry may be retried, but never under a cheaper
+                    # assumption for the same registered book and service day.
+                    schedule = (ceiling.scope.usage, ceiling.counter, ceiling.max_requests, bound.plan)
+                    if self._schedule is not None and self._schedule != schedule:
+                        raise ValueError('Changed cost registration')
+                    self._schedule = schedule
+                    rules.entry_bound(request, decision, account, quantity, notional, bound)
+                    origin = decision.plan.identity
+                else:
+                    if quantity > decision.inventory.quantity or shadow.limit > Decimal(decision.quote.bid):
+                        raise ValueError('Insufficient inventory or invalid exit limit')
+                    origin = decision.inventory.plan.identity
+                key = (side, origin, cutoff.isoformat(), decision.quote.source_id, quantity.normalize())
+                identifier = sha256(repr(key).encode()).hexdigest()
+                reservation = rules.Reservation(identifier, decision, side, quantity,
+                                                shadow.limit, notional, bound)
+            except _BAD as error:
+                reason = str(error) if type(error) is ValueError else 'Invalid risk inputs'
+                return rules.Result(cutoff, reason, shadow, None)
+            self._reservations[scope.symbol] = reservation
+            return rules.Result(cutoff, 'Reserved in replay', shadow, reservation)
