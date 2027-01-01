@@ -12,7 +12,7 @@ model calls, orders, strategy promotion, subscriptions or tax filings.
 | Risk | Deterministic eligibility, sizing, exposure, loss limits and entry vetoes | Model judgment, automatic policy changes, a guarantee of fill/exit prices | Existing rules in `backend/risk.py`, with enforcement and broker guards in `backend/engine.py` |
 | Health | Assess availability, freshness, incidents and recovery from observations; maintain its own heartbeat | Performance/cost accounting, order authority, enabling workers after recovery | Separate `backend/health_engine.py` process and ledger |
 | Telemetry | Record operational measurements: worker activity, durations, attempts, tokens, usage, errors and data lineage | Decide profitability, infer invoices from token counts, change trading behavior | Existing events, worker observations and usage receipts; not yet a separate complete subsystem |
-| Accounting | Reconcile fills, fees, custody and cash flows; calculate realized/unrealized P&L and platform costs; retain lot, invoice and export records | Invent missing fees, declare expenses deductible, delay protective exits or alter risk rules | On-demand gross/custody/fee proof in `backend/accounting_engine.py` (see ACCOUNTING-ENGINE.md); no complete net P&L, basis completeness or tax-ready export |
+| Accounting | Reconcile fills, fees, custody and cash flows; calculate realized/unrealized P&L and platform costs; retain lot, invoice and export records. In the offline study, value remaining inventory using dated Research marks and supply Risk with marginal-cost evidence available at the decision cutoff. | Invent missing fees, declare expenses deductible, delay protective exits or alter risk rules | On-demand gross/custody/fee proof in `backend/accounting_engine.py` (see ACCOUNTING-ENGINE.md); no complete net P&L, basis completeness or tax-ready export |
 | Learning | Offline outcome evaluation and model-research evaluation with explicit evidence limitations | Live strategy changes, risk overrides, automatic promotion, broker execution or unscheduled model calls | Decision/evidence recording plus the on-demand offline audit in `backend/learning_engine.py`; no training or promotion |
 
 The `experiments/gate-data-adapters-v1.json` and `-v2.json` manifests record
@@ -30,8 +30,8 @@ outputs and refusal reasons. No model call belongs in a trade decision.
 
 | Engine | Proposed output and readers | Current boundary |
 | --- | --- | --- |
-| Research | Point-in-time market and session facts for Scanner, Strategy and Risk. Send news separately to Reporting and required evidence checks. | The existing research cycle combines more inputs, including article evidence. |
-| Scanner | Rank and update the market-only watchlist for Strategy and Reporting. Explain changes, expiry and coverage. | This offline list is separate from the current reviewed research picks. It grants no eligibility. |
+| Research | Point-in-time market and session facts for Scanner, Strategy and Risk. Supply Execution with later executable quotes that include depth and size units, and Accounting with dated marks for remaining inventory. Send news separately to Reporting and required evidence checks. | The existing research cycle combines more inputs, including article evidence. |
+| Scanner | Rank and update the market-only watchlist for Strategy and Reporting. Explain changes, expiry and coverage. Execution reads the current version for entry revalidation. | This offline list is separate from the current reviewed research picks. It grants no eligibility. |
 | Strategy | Propose an entry, exit or new re-entry to Risk, or record a wait. Monitor held inventory after list removal. | The current intraday entry path supplies a hold and no signal bar. Held positions can still generate exits. |
 | Execution | Track reservations with Risk, report status to Strategy and send confirmed fills and corrections to Accounting. Reconcile uncertainty before retrying. | The simulator has no broker authority. The existing writer retains locks, verification and durable intent. |
 | Reporting | Present decisions, exceptions, Health and dated Accounting statements. Retain the original evidence for offline evaluation. | The dashboard reads saved audits. It cannot recalculate money or authorize actions. |
@@ -46,8 +46,11 @@ flowchart LR
   Research -->|bars and quotes| Strategy
   Research -->|required evidence| Risk
   Research -->|news context| Reporting
+  Research -->|later executable quotes with depth and size units| Execution
+  Research -->|dated valuation marks| Accounting
   Scanner -->|watchlist| Strategy
   Scanner -->|coverage| Reporting
+  Scanner -->|current watchlist version for entries| Execution
   Strategy -->|proposal| Risk
   Strategy -->|wait| Reporting
   Risk -->|bounded decision| Execution
@@ -60,6 +63,7 @@ flowchart LR
   Telemetry -->|observations| Health
   Telemetry -->|timing| Reporting
   Health -->|incidents| Reporting
+  Accounting -->|marginal-cost evidence at decision cutoff| Risk
   Accounting -->|statement| Reporting
   Reporting -->|evidence| Learning
   Learning -.->|offline findings| Reporting
@@ -97,8 +101,10 @@ output, identity and clock. P10 adapts those records to this common vocabulary.
    exposure. Execution records a simulated partial fill on a later quote.
    Accounting books only the filled quantity. Telemetry records each attempt.
 2. A later halt blocks a fresh entry in A even if Health last reported success.
-   Risk records the veto. Scanner never substitutes B. Execution supervises
-   held, working and uncertain positions until flat and reconciled.
+   Risk records the veto. Scanner never substitutes B. Strategy keeps evaluating
+   stop, target, time and trend exits for held inventory after list removal.
+   Execution tracks working and uncertain orders and reservations through final
+   reconciliation.
 3. A missing acknowledgment leaves the remaining reservation in place.
    Reconcile before retrying. Health reports stale observations. Reporting
    shows uncertainty and withholds stale amounts. A later fee correction
