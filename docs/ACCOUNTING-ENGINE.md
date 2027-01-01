@@ -68,6 +68,51 @@ evaluation, JSON/Markdown reports and source CSV exports. Existing runs remain.
   and are not added to that bill again. Duplicate/conflicting bill identities
   are rejected. Unknown amounts stay unknown.
 
+## Offline operating expenses
+
+The P06 [expense calculation](../backend/engines/accounting/expenses.py)
+prices invented [Telemetry receipts](../backend/engines/telemetry/usage.py).
+It runs in memory. It never reads the private input file below, writes a
+ledger or changes the saved Accounting report.
+
+Call `operating_expenses(rows, plans=..., coverage=..., cutoff=...)` with
+a UTC cutoff. Supply postings and budgets separately. Each service
+identifies one priced product. Use a unique plan ID for each billing
+period. The period includes its first date and excludes its end date.
+Only closed UTC dates accrue costs.
+
+- Declare the expected `(Scope, attempt_id)` pairs for each service date.
+  An empty inventory means a verified idle day. Missing coverage leaves
+  the affected cost unknown. Conflicting identities raise a fixed error.
+- Divide the recurring cost across the full billing period, including idle
+  days. Allocate leftover cents to the earliest dates. Count each attempt
+  on its UTC finish date. A retry can consume units. A redelivery cannot.
+- Share included units across sessions and sources for the same plan and
+  unit. Apply the outcome's billing rule before consuming the allowance.
+  Price only the excess. Rates use exact decimals in the plan currency.
+  Round each day's charge for a unit once to the nearest cent, breaking
+  ties toward the even cent.
+- Match invoices to charges by identity at the knowledge cutoff. Replace
+  the estimate. A fixed charge covers the full plan period. A metered
+  charge covers one day and unit. A net invoice names credits it already
+  includes, so the calculation never subtracts them twice. A missing,
+  expired, revised or currency-mismatched credit leaves the net charge
+  and total unknown until the evidence agrees.
+  A bill spanning several days of usage cannot confirm a daily amount.
+- Keep budgets separate from spend. Never infer exchange rates or fill
+  missing costs with zero. Check `issues` for gaps. The `total_cents` field
+  can include estimates. Use `actual_cents` for fully confirmed spend.
+
+For the [roadmap example](ROADMAP.md#first-combined-statement), the day
+has a $1.00 plan allocation and a $0.50 estimated overage. A later $0.65
+posting replaces that estimate. The day's operating spend changes from
+$1.50 to $1.65. The earlier cutoff still returns $1.50. The actual total
+requires every charge to be confirmed. P08 will combine operating spend
+with trading results.
+
+Run `.venv/bin/python -m pytest -q tests/test_operating_expenses.py`
+from the repository root to exercise the offline cases.
+
 ## Private operating-cost inputs
 
 `runtime/accounting-inputs.json` is ignored by Git. Keep receipt contents,

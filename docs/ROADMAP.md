@@ -281,7 +281,8 @@ On January 1, 2027 the owner approved the
 and starting P01–P05. Offline intraday experiments and learning readiness may
 proceed alongside swing acceptance. This narrow exception to the October
 deferrals leaves connected intraday work and swing acceptance unchanged.
-P06–P16 describe later work. They grant no permission to start it.
+After P01–P05 merged, the owner approved the offline P06 and P07 work in
+parallel. P08–P16 describe later work and require a separate decision.
 
 Use invented records and controlled business clocks through P14. The only
 performance exceptions in this plan are P09 and P14 measurements on fixed local
@@ -295,8 +296,10 @@ protected forward windows and existing server vetoes.
 P02–P05 followed P01 in parallel. The separately approved
 [domain move](ENGINE-BOUNDARIES.md#offline-engine-modules) supersedes the
 original Scanner file location. It preserves all four contracts and the
-test paths in `tests/`. The first combined statement needs P03, P04, P06
-and P08. It can proceed independently of market selection.
+test paths in `tests/`. P06 prices the usage measured in P03. P07 consumes
+the same evidence to assess freshness independently. The first combined
+statement needs P03, P04, P06 and P08. It can proceed independently of
+market selection.
 
 | PR | Requires | What the proof must show |
 | --- | --- | --- |
@@ -305,7 +308,7 @@ and P08. It can proceed independently of market selection.
 | P03 Telemetry | P01 | Count retries and redeliveries correctly. Preserve usage, units, scope, delays, provenance and unknowns. Leave all five producers pinned by `activity_gap_report.py` and their hashes unchanged. |
 | P04 Trade accounting | P01 | Reuse v3 per-book first-in, first-out conventions. Reconcile partial fills, transfers, opening basis, fees and fresh marks. Count asset debits, cash charges and embedded costs once. Leave the saved audit unchanged. |
 | P05 Archive eligibility | P01 | Check synthetic market and separate news inventories before payload access. Require registration, rights, coverage, publication, availability and revision history. Exclude uncertain or protected lookbacks and outcome spans. |
-| P06 Operating expenses | P03 | Match attempts to rates, bundles, overages, credits and invoices. Allocate recurring charges once across service dates including idle days. Keep budgets separate. Withhold unsupported conversions and incomplete totals. |
+| P06 Operating expenses | P03 | Match attempts to rates, bundles, overages, credits and invoices in the [offline expense check](ACCOUNTING-ENGINE.md#offline-operating-expenses). Allocate recurring charges once across service dates including idle days. Keep budgets separate. Withhold unsupported conversions and incomplete totals. |
 | P07 Health | P03 | Translate receipts into allowlisted observations. Prove replay cannot refresh stale data or disclose account details. Exercise heartbeat loss, inactivity and recovery. |
 | P08 Combined statement | P04, P06 | Join by interval and knowledge cutoff. Replay corrections, duplicates and reordered events. Preserve prior statements. |
 | P09 Reporting | P07, P08 | Display a local read-only statement with cutoff, mark age, costs and revisions. Show invalidation, unknown Health and recovery. Target local receipt-to-display p95 below one second. |
