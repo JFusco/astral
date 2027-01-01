@@ -232,6 +232,17 @@ def test_unresolved_winners_withhold_the_entire_batch(extra, reason):
     assert run(observations=(extra, *DATA[::-1])).reason == reason
 
 
+def test_multiple_admission_failures_are_stable_across_permutations_and_recovery():
+    data = (replace(find(Status), feed="OTHER"), replace(find(Quote), size_unit="lots"), *DATA)
+    forward = run(observations=data)
+    reverse = run(observations=data[::-1])
+    assert isinstance(forward, Wait) and isinstance(reverse, Wait)
+    assert forward == reverse
+    recovered = later(forward)
+    assert isinstance(recovered, Snapshot) and recovered.members == ("A", "B")
+    assert later(reverse) == recovered
+
+
 @pytest.mark.parametrize("item,changes,reason", [
     (find(Quote), dict(usable_at=T + 5 * SECOND), "missing_quote"),
     (find(Quote), dict(event_at=T), "no_subsequent_quote"),
@@ -244,6 +255,7 @@ def test_unresolved_winners_withhold_the_entire_batch(extra, reason):
     (find(Quote), dict(size_unit="lots"), "invalid_units"),
     (find(Metadata), dict(price_unit="EUR"), "invalid_units"),
     (find(Bar), dict(high=99), "invalid_range"),
+    (find(Bar), dict(high=99, low=0), "invalid_range"),
     (find(Bar), dict(low=101), "invalid_range"),
     (find(Quote), dict(bid=102.98), "invalid_number"),
     (find(Bar), dict(volume="NaN"), "invalid_number"),
@@ -254,10 +266,11 @@ def test_unresolved_winners_withhold_the_entire_batch(extra, reason):
     (find(Universe), dict(ids=("A", "B", "X")), "universe_mismatch"),
     (find(Clock), dict(is_open=False), "session_changed"),
 ], ids=["quote-at-seal", "quote-at-T", "before-source", "before-receipt", "naive-time", "venue", "feed",
-        "adjustment", "lots", "currency", "high", "low", "float", "nonfinite", "bool-size", "integer-halt",
-        "metadata", "universe-at-open", "wrong-id", "closed-clock"])
+        "adjustment", "lots", "currency", "high", "high-with-zero-low", "low", "float", "nonfinite",
+        "bool-size", "integer-halt", "metadata", "universe-at-open", "wrong-id", "closed-clock"])
 def test_malformed_or_unverifiable_inputs_cannot_create_a_partial_list(item, changes, reason):
-    assert run(observations=change(item, **changes)).reason == reason
+    result = run(observations=change(item, **changes))
+    assert isinstance(result, Wait) and result.reason == reason
 
 
 @pytest.mark.parametrize("missing", [
@@ -294,6 +307,16 @@ def test_strict_utc_deadline_and_calendar_boundaries():
     assert run(calendar=replace(CALENDAR, sessions=(*HISTORY, shifted))).reason == "invalid_session"
     assert run(calendar=replace(CALENDAR, usable_at=OPEN)).reason == "late_calendar"
     assert run(calendar=replace(CALENDAR, sessions=(*SESSIONS, TODAY))).reason == "conflicting_sessions"
+
+
+@pytest.mark.parametrize("missed_slots", [1, 2], ids=["one-deadline", "two-deadlines"])
+def test_late_decision_cannot_backfill_missed_slots(missed_slots):
+    result = run(decision_at=T + missed_slots * STEP + 7 * SECOND)
+    assert isinstance(result, Wait) and result.reason == "outside_deadline"
+    for step in range(1, missed_slots + 1):
+        result = later(result, step=step)
+        assert isinstance(result, Wait)
+    assert later(result, step=missed_slots + 1).members == ("A", "B")
 
 
 @pytest.mark.parametrize("item,age", [
@@ -384,6 +407,19 @@ def test_wait_replaces_the_previous_list_and_allows_recovery_only_at_a_later_slo
     assert later(None).reason == "missed_slot"
     malformed = run(observations=change(find(Quote), bid="unknown"))
     assert later(malformed).members == ("A", "B")
+
+
+def test_an_invalid_cutoff_and_subsequent_wait_preserve_sealed_history():
+    first = run()
+    failed = run(previous=first, cutoff=(T + STEP).replace(tzinfo=None),
+                 decision_at=T + STEP + 6 * SECOND)
+    assert isinstance(failed, Wait) and failed.reason == "invalid_clock"
+    skipped = later(failed, step=2)
+    assert isinstance(skipped, Wait)
+    changed = change(find(Bar, "C", T), volume=5100)
+    result = later(skipped, step=3, data=changed)
+    assert isinstance(result, Wait) and result.reason == "changed_history"
+    assert later(skipped, step=3, data=(*DATA, correction())).members == ("A", "C")
 
 
 def test_replacement_alone_invalidates_the_old_version_even_for_a_retained_member():

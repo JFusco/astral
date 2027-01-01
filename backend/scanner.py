@@ -1,9 +1,10 @@
 """Deterministic, in-memory watchlists for the invented intraday study.
 
-Pass complete deliveries and the most recent result for the same book. The
-caller retains observations (including later corrections) and supplies the
-current result and all known invalidations at each membership check. No list
-confers permission to trade.
+Pass complete deliveries and the most recent result for the same book and
+session. Pass previous=None at that session's 12:30 New York slot. The caller
+retains observations (including later corrections) and supplies the current
+result and all known invalidations at each membership check. No list confers
+permission to trade.
 """
 from collections import defaultdict
 from dataclasses import dataclass, fields, replace
@@ -164,6 +165,7 @@ class Wait:
     # Preserve admitted history across gaps without exposing an old list.
     lineage: tuple[Lineage, ...]
     last_seal: datetime | None
+    last_decision_at: datetime | None
     version: str = ""
 
 
@@ -304,7 +306,7 @@ def _normalize(item, policy, ids):
     if type(item) is Bar:
         _require(item.replaces is None or _id(item.replaces), "invalid_revision")
         o, h, low, c = map(_number, (item.open, item.high, item.low, item.close))
-        _require(min(o, h, low, c) <= 0 or low <= min(o, c) <= max(o, c) <= h, "invalid_range")
+        _require(low <= min(o, c) and max(o, c) <= h, "invalid_range")
         return replace(item, open=o, high=h, low=low, close=c, volume=_number(item.volume))
     return item
 
@@ -324,22 +326,31 @@ def _admit(observations, read_id, retry, cutoff, calendar, policy, ids, windows)
 
     closes = {close for window in windows for close in window}
     admitted = {}
+    failures = set()
     for item in observations:
-        _require(type(item) in (Clock, Universe, Metadata, Quote, Status, Bar), "unexpected_observation")
-        _require(_utc(item.usable_at), "invalid_event_time")
-        if item.usable_at >= seal:
-            continue
-        item = _normalize(item, policy, ids)
-        if type(item) is Bar and item.event_at not in closes:
-            continue
-        _require(item.source_id != calendar.source_id, "conflicting_source")
-        prior = admitted.get(item.source_id)
-        if prior is not None:
-            _require(replace(item, received_at=prior.received_at, usable_at=prior.usable_at) == prior,
-                     "conflicting_source")
-            if (item.usable_at, item.received_at) >= (prior.usable_at, prior.received_at):
+        try:
+            _require(type(item) in (Clock, Universe, Metadata, Quote, Status, Bar), "unexpected_observation")
+            _require(_utc(item.usable_at), "invalid_event_time")
+            if item.usable_at >= seal:
                 continue
-        admitted[item.source_id] = item
+            item = _normalize(item, policy, ids)
+            if type(item) is Bar and item.event_at not in closes:
+                continue
+            _require(item.source_id != calendar.source_id, "conflicting_source")
+            prior = admitted.get(item.source_id)
+            if prior is not None:
+                _require(replace(item, received_at=prior.received_at, usable_at=prior.usable_at) == prior,
+                         "conflicting_source")
+                if (item.usable_at, item.received_at) >= (prior.usable_at, prior.received_at):
+                    continue
+            admitted[item.source_id] = item
+        except _Missing as exc:
+            failures.add(str(exc))
+        except (TypeError, ValueError, OverflowError):
+            failures.add("malformed_evidence")
+    # Choose a stable reason even when multiple observations fail admission.
+    if failures:
+        raise _Missing(min(failures))
 
     # Index once in stable order. A historical window never depends on delivery order.
     groups = defaultdict(list)
@@ -445,32 +456,44 @@ def scan(*, expected_ids: tuple[str, ...], observations: tuple[Observation, ...]
     First slot is 12:30 New York time. Later slots require the preceding
     result, including a wait. Replaying a sealed slot cannot rewrite it.
     """
-    slot, prior, last_seal = None, (), None
+    slot, prior, last_seal, last_decision_at = None, (), None, None
+    old, prior_version = (), None
     try:
+        # Load the predecessor before validating controls so a wait keeps sealed history.
+        if previous is not None:
+            _require(_intact(previous), "invalid_previous")
+            slot, prior, prior_version = previous.slot, previous.lineage, previous.version
+            if type(previous) is Snapshot:
+                old, last_seal = previous.members, slot.cutoff + _SEAL
+                last_decision_at = previous.decision_at
+            else:
+                last_seal, last_decision_at = previous.last_seal, previous.last_decision_at
+
+        # A decision time can advance the clock even when its slot produces a wait.
+        valid_decision_time = _utc(decision_at)
+        if valid_decision_time:
+            last_decision_at = decision_at if last_decision_at is None else max(last_decision_at, decision_at)
+
         _require(type(policy) is Policy and _id(policy.venue) and _id(policy.feed)
                  and _id(policy.version) and policy.version in ("synthetic-v1", "overlap-v1"), "invalid_policy")
         _require(_id(book), "invalid_book")
-        _require(_utc(cutoff), "invalid_clock")
         ids = _ids(expected_ids)
-        slot = Slot(book, policy, ids, cutoff)
-        old, prior_version = (), None
         if previous is not None:
-            _require(_intact(previous), "invalid_previous")
-            _require(type(previous.slot) is Slot and
-                     replace(previous.slot, cutoff=cutoff, universe=None) == slot, "different_series")
-            prior, prior_version = previous.lineage, previous.version
-            if type(previous) is Snapshot:
-                old, last_seal = previous.members, previous.slot.cutoff + _SEAL
-            else:
-                last_seal = previous.last_seal
-            if previous.slot.cutoff > cutoff:
-                return _seal(Wait("superseded", previous.slot, prior, last_seal))
-            slot = replace(previous.slot, cutoff=cutoff)
+            _require(type(slot) is Slot and (slot.book, slot.policy, slot.expected_ids) == (book, policy, ids),
+                     "different_series")
+
+        _require(_utc(cutoff), "invalid_clock")
+        if previous is None:
+            slot = Slot(book, policy, ids, cutoff)
+        else:
+            _require(slot.cutoff <= cutoff, "superseded")
+            slot = replace(slot, cutoff=cutoff)
             if not (type(previous) is Snapshot and previous.slot.cutoff == cutoff):
                 _require(previous.slot.cutoff + _STEP == cutoff, "missed_slot")
 
-        _require(_utc(decision_at), "invalid_clock")
+        _require(valid_decision_time, "invalid_clock")
         _require(cutoff + _SEAL <= decision_at < cutoff + _DEADLINE, "outside_deadline")
+        _require(decision_at == last_decision_at, "clock_reversed")
         calendar, session, windows = _calendar(calendar, policy, cutoff)
         _require(previous is not None or len(windows[-1]) == 36, "missed_slot")
         groups, input_digest = _admit(observations, read_id, retry, cutoff, calendar, policy, ids, windows)
@@ -510,9 +533,9 @@ def scan(*, expected_ids: tuple[str, ...], observations: tuple[Observation, ...]
                             tuple(i for i in old if i not in members))
         return _seal(snapshot)
     except _Missing as exc:
-        return _seal(Wait(str(exc), slot, prior, last_seal))
+        return _seal(Wait(str(exc), slot, prior, last_seal, last_decision_at))
     except (TypeError, ValueError, OverflowError):
-        return _seal(Wait("malformed_evidence", slot, prior, last_seal))
+        return _seal(Wait("malformed_evidence", slot, prior, last_seal, last_decision_at))
 
 
 def is_member(current: Snapshot | Wait, version: str, instrument: str, at: datetime,
