@@ -19,41 +19,54 @@ function replay(through: number) {
   );
 }
 
-test("the keyboard selects one dated statement without a network or trading action", async ({ page }) => {
-  const requests: string[] = [];
-  await page.route("**/*", (route) => {
-    requests.push(route.request().url());
-    return route.abort();
+for (const height of [720, 650]) {
+  test(`the keyboard shows focus and selects one dated statement at 1280x${height}`, async ({ page }) => {
+    const requests: string[] = [];
+    await page.route("**/*", (route) => {
+      requests.push(route.request().url());
+      return route.abort();
+    });
+    await page.setViewportSize({ width: 1280, height });
+    await page.setContent(replay(6));
+    const article = page.getByRole("article");
+    const amount = article.getByRole("status", { name: "After costs" });
+
+    async function expectFocusedRevision(name: RegExp) {
+      const radio = page.getByRole("radio", { name });
+      await expect(radio).toBeFocused();
+      await expect(radio).toBeChecked();
+      await expect(page.locator("label").filter({ hasText: name })).toBeInViewport({ ratio: 0.5 });
+      await expect(article).toHaveCount(1);
+    }
+
+    await expect(article).toHaveCount(1);
+    await expect(amount).toHaveText("$7.85");
+    await expect(article).toContainText("131 s");
+    await expect(article).toContainText("2024-03-01 00:02:10 UTC");
+    await page.keyboard.press("Tab");
+    await expectFocusedRevision(/New mark/);
+    await page.keyboard.press("ArrowLeft");
+    await expectFocusedRevision(/Mark expired/);
+    await expect(amount).toHaveText("Unknown");
+    await expect(article).toContainText("The price mark expired");
+    await expect(article).toContainText("$1.65");
+    await expect(article).toContainText("Healthy");
+    await expect(article).not.toContainText("$10.85");
+    await page.keyboard.press("ArrowLeft");
+    await expectFocusedRevision(/Heartbeat gap/);
+    await expect(amount).toHaveText("$10.85");
+    await expect(article).toContainText("No current heartbeat");
+    await page.setViewportSize({ width: 320, height: 740 });
+    await page.getByText("First estimate", { exact: true }).click();
+    await expect(amount).toHaveText("$11.10");
+    await expect(article).toContainText("Estimated");
+    await expect(article).toContainText("Earlier cutoff");
+    await expect(page.getByRole("button")).toHaveCount(0);
+    await expect(page.getByRole("link")).toHaveCount(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+    expect(requests).toEqual([]);
   });
-  await page.setContent(replay(6));
-  const article = page.getByRole("article");
-  const amount = article.getByRole("status", { name: "After costs" });
-  await expect(article).toHaveCount(1);
-  await expect(amount).toHaveText("$7.85");
-  await expect(article).toContainText("131 s");
-  await expect(article).toContainText("2024-03-01 00:02:10 UTC");
-  await page.keyboard.press("Tab");
-  await expect(page.getByRole("radio", { name: /New mark/ })).toBeFocused();
-  await page.keyboard.press("ArrowLeft");
-  await expect(page.getByRole("radio", { name: /Mark expired/ })).toBeChecked();
-  await expect(amount).toHaveText("Unknown");
-  await expect(article).toContainText("The price mark expired");
-  await expect(article).toContainText("$1.65");
-  await expect(article).toContainText("Healthy");
-  await expect(article).not.toContainText("$10.85");
-  await page.keyboard.press("ArrowLeft");
-  await expect(amount).toHaveText("$10.85");
-  await expect(article).toContainText("No current heartbeat");
-  await page.setViewportSize({ width: 320, height: 740 });
-  await page.getByText("First estimate", { exact: true }).click();
-  await expect(amount).toHaveText("$11.10");
-  await expect(article).toContainText("Estimated");
-  await expect(article).toContainText("Earlier cutoff");
-  await expect(page.getByRole("button")).toHaveCount(0);
-  await expect(page.getByRole("link")).toHaveCount(0);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
-  expect(requests).toEqual([]);
-});
+}
 
 const updates = [
   { input: [10, "fee_cents", 150], time: "00:00:10", value: "$11.00", health: "Healthy" },

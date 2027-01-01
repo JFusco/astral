@@ -20,8 +20,13 @@ _ISSUES = {
     'missing_mark': 'No price mark is available.',
     'conflicting_marks': 'The latest price marks disagree.',
     'unknown_fee': 'The trading fee is unknown.',
+    'expired_fee': 'The trading fee evidence expired.',
+    'missing_fee_coverage': 'Trading fee coverage is incomplete.',
+    'missing_opening': 'The opening position is missing.',
     'missing_plan': 'A plan charge is missing.',
     'incomplete_coverage': 'Usage coverage is incomplete.',
+    'unknown_units': 'The billable usage units are unknown.',
+    'unsupported_conversion': 'Operating costs cannot be converted to USD with the available evidence.',
 }
 
 
@@ -34,11 +39,13 @@ def _money(value):
     return f"{sign}${whole}.{fraction.rstrip('0').ljust(2, '0')}"
 
 
-def _cents(value):
+def _cents(value, currency):
     if value is None:
         return 'Unknown'
     whole, cents = divmod(abs(value), 100)
-    return f"{'−' if value < 0 else ''}${whole:,}.{cents:02d}"
+    sign = '−' if value < 0 else ''
+    unit = '$' if currency == 'USD' else f'{escape(currency)} '
+    return f'{sign}{unit}{whole:,}.{cents:02d}'
 
 
 def _age(delta):
@@ -68,8 +75,16 @@ def _health(signal):
 def _detail(revision, index, latest):
     account = revision.accounting
     trade = account.trading
+    fees = trade.fees
+    if fees.embedded_usd == 0:
+        fee_lines = _line('Fees', _money(fees.additional_cost_usd), fees.status)
+    else:
+        fee_lines = (
+            _line('Additional fees', _money(fees.additional_cost_usd), f'All fees {fees.status}')
+            + _line('Fees included in fill prices', _money(fees.embedded_usd))
+        )
     lines = ''.join(_line('Plan allocation' if line.charge.unit is None else 'Usage',
-                          _cents(line.amount_cents), line.status) for line in account.daily_lines)
+                          _cents(line.amount_cents, line.currency), line.status) for line in account.daily_lines)
     signal = ''.join(_health(item) for item in revision.observations)
     issues = {_ISSUES.get(code, 'Some evidence is missing or inconsistent.') for code in account.issues}
     explanation = ' '.join(sorted(issues)) or 'Includes open gains and losses. This amount can change.'
@@ -89,7 +104,7 @@ def _detail(revision, index, latest):
         <div><h3>Trading</h3><dl>
           {_line('Realized', _money(trade.realized_usd))}
           {_line('Open', _money(trade.unrealized_usd))}
-          {_line('Fees', _money(trade.fees.additional_cost_usd), trade.fees.status)}
+          {fee_lines}
           {_line('Trading net', _money(trade.trading_net_usd))}
         </dl></div>
         <div><h3>Operating costs</h3><dl>
@@ -115,6 +130,10 @@ def _change(revision, prior):
         return 'Fee posted' if now.trading.fees.status == 'confirmed' else 'Fee update'
     if now.daily_lines != before.daily_lines:
         return 'Costs confirmed' if now.status == 'costs-confirmed' else 'Cost update'
+    if now.trading.inputs != before.trading.inputs:
+        return 'Trade update'
+    if before.issues:
+        return 'Evidence recovered'
     if any(s.reason == 'heartbeat' for s in revision.observations):
         return 'Heartbeat gap'
     if any((s.status, s.reason) != (p.status, p.reason)
@@ -127,9 +146,9 @@ def _choice(revision, prior, index, latest):
     account = revision.accounting
     name = _change(revision, prior)
     estimate = '<small>Estimated</small>' if account.status == 'estimated' else ''
-    return f"""<input type="radio" name="revision" id="rev-{index}" aria-controls="view-{index}"
-      {'checked' if latest else ''}>
-    <label for="rev-{index}">
+    return f"""<label for="rev-{index}">
+      <input type="radio" name="revision" id="rev-{index}" aria-controls="view-{index}"
+        {'checked' if latest else ''}>
       <span><b>{name}</b><small>{account.cutoff.time().isoformat()} UTC</small></span>
       <strong>{_money(account.combined_usd)}{estimate}</strong>
       <span class="sr">{'Latest' if latest else 'Earlier'}</span>

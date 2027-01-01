@@ -52,6 +52,7 @@ input, .sr {
   white-space: nowrap;
 }
 label {
+  position: relative;
   padding: 13px 16px;
   border: 1px solid var(--line);
   border-radius: 12px;
@@ -62,9 +63,9 @@ label:hover { border-color: var(--muted) }
 label small { display: block; margin-top: 3px }
 label strong { font-weight: 550; font-size: 1.05rem; text-align: right }
 label strong small { font-weight: 400; font-size: .75rem }
-input:checked + label b::before { content: '✓ '; }
-input:checked + label { color: var(--lime); border-color: var(--lime); background: #16251d }
-input:focus-visible + label { outline: 2px solid var(--cyan); outline-offset: 2px }
+label:has(input:checked) b::before { content: '✓ '; }
+label:has(input:checked) { color: var(--lime); border-color: var(--lime); background: #16251d }
+label:has(input:focus-visible) { outline: 2px solid var(--cyan); outline-offset: 2px }
 article {
   display: none;
   grid-column: 1;
@@ -76,7 +77,7 @@ article {
   overflow-wrap: anywhere;
   --pad: clamp(18px, 2.6vw, 30px);
 }
-input:checked + label + article { display: block }
+label:has(input:checked) + article { display: block }
 .hero { padding: var(--pad); border-bottom: 1px solid var(--line) }
 .badge {
   color: var(--ink);
