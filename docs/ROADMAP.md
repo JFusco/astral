@@ -282,7 +282,8 @@ and starting P01–P05. Offline intraday experiments and learning readiness may
 proceed alongside swing acceptance. This narrow exception to the October
 deferrals leaves connected intraday work and swing acceptance unchanged.
 After P01–P05 merged, the owner approved the offline P06 and P07 work in
-parallel. P08–P16 describe later work and require a separate decision.
+parallel. The owner subsequently approved the offline P08 combined
+statement. P09–P16 describe later work and require a separate decision.
 
 Use invented records and controlled business clocks through P14. The only
 performance exceptions in this plan are P09 and P14 measurements on fixed local
@@ -322,13 +323,15 @@ market selection.
 
 ### First combined statement
 
-The P08 fixture buys ten units at $100 and sells four at $102. A mark of $101
+The [P08 fixture](ACCOUNTING-ENGINE.md#offline-combined-statement)
+buys ten units at $100 and sells four at $102. A mark of $101
 on the other six gives $8 realized and $6 open before costs. Report trading net
 separately from operating spend and external cash flows.
 
 | Revision | Trading fees | Trading net including open gain | Plan allocation | Overage | Combined hypothetical result |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Estimated | $1.40 | $12.60 | $1.00 | $0.50 | $11.10 |
+| Posted fees, estimated overage | $1.50 | $12.50 | $1.00 | $0.50 | $11.00 |
 | Posted fees and overage | $1.50 | $12.50 | $1.00 | $0.65 | $10.85 |
 
 Replace estimates by identity and retain any remaining estimate labels.
