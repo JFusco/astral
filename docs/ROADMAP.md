@@ -286,8 +286,8 @@ parallel. The owner subsequently approved the offline P08 combined
 statement, then approved P09 Reporting and P10 market inputs in parallel.
 The owner approved P11 Strategy and P12 Risk for offline replay. P12 uses
 the reviewed P11 interface. The owner then approved P13 for synthetic
-execution replay and P14 for an invented session. P15 and P16 still
-require a separate decision.
+execution replay, P14 for an invented session and P15 for the offline
+coverage audit. Archive access and P16 still require separate decisions.
 
 Use invented records and controlled business clocks through P14. The only
 performance exceptions in this plan are P09 and P14 measurements on fixed local
@@ -474,6 +474,73 @@ shows quote age and simulated receipt delay separately. P14 sets no target.
 
 Run `.venv/bin/python -m pytest -q tests/test_intraday_session.py` to check
 both endings, including the cash and share differences while a fill is in transit.
+
+### Audit the frozen intraday baseline
+
+Run [P15](../backend/engines/reporting/history.py) from the repository
+root. Open the resulting standalone page and expand any date to inspect
+the pick, reasons and simulated order. The report uses invented inputs.
+It cannot establish historical coverage, returns or permission to trade.
+
+```sh
+report=$(mktemp -d)
+.venv/bin/python -m backend.engines.reporting.history > "$report/pilot.html"
+printf '%s\n' "$report/pilot.html"
+.venv/bin/python -m pytest -q tests/test_historical_replay.py
+```
+
+The [registration](../backend/engines/research/pilot.py) fixes 40 distinct
+candidate dates before inspecting results. Keep all 40, including closed
+dates, delistings, unresolved orders and gaps. No substitutions. These
+are development cases and cannot serve as untouched confirmation.
+
+| Group | Ten dates per group |
+| --- | --- |
+| Early | Second Wednesday of February and August, 2015–2019 |
+| Late | Second Wednesday of February and August, 2021–2025 |
+| Calendar | Friday after the fourth Thursday of November, 2015–2024 |
+| Ordinary | Second Wednesday of May, 2016–2025 |
+
+The fixture treats the calendar group as short sessions and uses 20
+preceding weekdays for warm-up. All dates, session hours, SPY, QQQ and
+IWM prices, halts, delistings and fees need independent verification
+before any historical use. The fixed basket cannot establish results
+for a wider universe. The pilot checks a source and schedule digest
+against [the saved baseline](../backend/engines/research/pilot.sha256)
+before reading inventory. If it changes, stop and review the differences.
+Preserve the original version for comparisons. A local digest cannot
+authenticate a vendor or establish when someone selected a rule.
+
+1. Screen the complete synthetic market inventory through January 1,
+   2026 at 00:00 UTC. Check rights through that cutoff, including late
+   withdrawals. Recheck each stage at its own cutoff. Keep later
+   corrections in the audit. Missing market inputs withhold the whole
+   list. A missing handoff affects only the corresponding attempt.
+2. Start each date flat with $10,000. Use the first five-minute scan
+   ending at 12:30 p.m. New York time. Seal inputs one microsecond
+   before the fifth second and decide at the sixth second. Evaluate
+   only the leader under Scanner’s volume, spread and ID ordering.
+   Never replace a rejected leader. Keep the existing planner, cost
+   hurdle, admission limits and simulator vetoes.
+3. For an approved 0.08 share buy, simulate dispatch at the seventh
+   second and check one later quote at the eighth. Each handoff has
+   its own registration. The fixture assumes immediate publication at
+   these instants. Unknown share units, a late quote or missing evidence
+   cannot establish a nonfill. An observed ask above the resting limit
+   establishes a nonfill only at that instant.
+4. Keep the reservation and any provisional match outstanding. Stop
+   before cancellation, confirmation or exit. The fee assumption is
+   two basis points per fill with a $1 daily plan and no per-request
+   charge. P14 separately exercises settlement and supervision.
+5. Audit synthetic media metadata separately for context. Check first
+   publication, availability, revisions and withdrawals. No training
+   rights are assumed. News cannot choose the dates, symbols, features,
+   decisions, training population or labels.
+
+A later archive request must specify sources, permissions, versions,
+cost limits, the actual exchange calendar, point-in-time membership,
+lookbacks and outcome spans. Recheck protected windows before any read.
+No historical payload, model fitting or service integration is part of P15.
 
 ### First combined statement
 
