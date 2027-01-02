@@ -127,7 +127,7 @@ def main(argv=None):
     for stage in _STAGES:
         try:
             answer = input(f'{stage.action} [{stage.word}] or stop > ')
-        except (EOFError, KeyboardInterrupt, OSError):
+        except (EOFError, KeyboardInterrupt, OSError, RuntimeError, ValueError):
             answer = ''
         if answer != stage.word:
             print('\nStopped. Supervision still required.' if report else '\nStopped before simulation.')
@@ -138,8 +138,7 @@ def main(argv=None):
             else:
                 current = recovery_drill.recover(report.journal, report.checkpoint, through=stage.step)
             _check(stage, current, report)
-        except (KeyboardInterrupt, ValueError, TypeError, ArithmeticError, AttributeError,
-                LookupError, StopIteration, OSError):
+        except (KeyboardInterrupt, Exception):
             print('\nState unknown. Stop and retain supervision. Do not retry an order.')
             return 2
         _display(current, stage)

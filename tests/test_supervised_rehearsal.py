@@ -3,6 +3,7 @@ from dataclasses import replace
 from decimal import Decimal as D
 from io import StringIO
 import socket
+import sqlite3
 
 import pytest
 
@@ -59,10 +60,12 @@ def pauses(history, monkeypatch):
     (1, '', 'Buy reconciled'),
     (2, 'verify', 'Partial sale'),
     (3, 'cancel', 'Cancel pending'),  # Never accept the previous response twice.
-    (4, EOFError, 'Cancel unresolved'),
+    (4, EOFError(), 'Cancel unresolved'),
     (5, 'stop', 'Residual position'),
-    (6, KeyboardInterrupt, 'Venue shows zero'),
+    (6, KeyboardInterrupt(), 'Venue shows zero'),
     (7, 'stop', 'Amounts agree'),
+    pytest.param(1, UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid start byte'),
+                 'Buy reconciled', id='undecodable-input-after-start'),
 ])
 def test_refusal_keeps_the_last_exposure_without_advancing(position, response, expected,
                                                           pauses, monkeypatch, capsys):
@@ -70,7 +73,7 @@ def test_refusal_keeps_the_last_exposure_without_advancing(position, response, e
 
     def answer(prompt):
         value = next(choices)
-        if isinstance(value, type):
+        if isinstance(value, BaseException):
             raise value
         return value
 
@@ -83,6 +86,42 @@ def test_refusal_keeps_the_last_exposure_without_advancing(position, response, e
         assert 'Supervision still required' in output
     if position in (6, 7):
         assert 'Reserved 0.02 shares' in output and 'Flat and reconciled' not in output
+
+
+@pytest.mark.parametrize('stdin_state', ['detached', 'closed'])
+def test_unavailable_stdin_stops_before_simulation(stdin_state, pauses, monkeypatch, capsys):
+    stdin = None
+    if stdin_state == 'closed':
+        stdin = StringIO()
+        stdin.close()
+    monkeypatch.setattr('sys.stdin', stdin)
+
+    assert main([]) == 1
+    assert pauses == []
+    output = capsys.readouterr().out
+    assert 'Stopped before simulation.' in output
+    assert 'rehearsal complete' not in output
+
+
+def test_sqlite_replay_failure_retains_supervision(pauses, monkeypatch, capsys):
+    advance = recovery_drill.recover
+
+    def recover(*args, through):
+        if through == 'exit_cancel':
+            pauses.append(through)
+            raise sqlite3.OperationalError('disk I/O error')
+        return advance(*args, through=through)
+
+    monkeypatch.setattr(recovery_drill, 'recover', recover)
+    monkeypatch.setattr('sys.stdin', StringIO('\n'.join(WORDS) + '\n'))
+
+    assert main([]) == 2
+    assert pauses == list(STEPS[:3])
+    output = capsys.readouterr().out
+    assert 'State unknown. Stop and retain supervision.' in output
+    assert 'Cancel pending.' not in output
+    assert '[wait]' not in output
+    assert 'rehearsal complete' not in output
 
 
 @pytest.mark.parametrize('step,damage', [
