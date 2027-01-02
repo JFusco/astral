@@ -1,0 +1,76 @@
+/* Standalone local report. */
+:root {
+  color-scheme: dark;
+  --muted: #abc0cf;
+  --line: #293d4b;
+  --panel: #0c141f;
+  --blue: #63e0dc;
+  --gold: #ffcf89;
+  background: #070b11;
+  color: #e8eff3;
+  font: 16px/1.5 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+* { box-sizing: border-box }
+body, h1, h2, h3, p, dl, dd, ul, figure { margin: 0 }
+main { max-width: 1210px; padding: 0 clamp(16px, 4vw, 52px) 28px; margin: auto }
+header, header div, aside { display: flex; align-items: center; gap: 12px }
+header { justify-content: space-between; padding: 20px 0; border-bottom: 1px solid var(--line) }
+header div { letter-spacing: .15em; font-weight: 750 }
+header svg { color: #bdf48b }
+header span, summary strong, .rules summary { color: var(--blue); font-size: .9rem }
+h1 { margin: 26px 0 5px; font-size: clamp(2rem, 4vw, 2.65rem); line-height: 1.12; letter-spacing: -.04em }
+h2 { font-size: 1.26rem; letter-spacing: -.02em }
+h3 { font-size: 1rem }
+p, dt, footer, figcaption, .trial > summary span + span { color: var(--muted); font-size: .94rem }
+p { text-wrap: pretty }
+section, .trial { border: 1px solid var(--line); background: var(--panel); border-radius: 15px }
+section { display: grid; grid-template-columns: 1.85fr 1fr; gap: 38px; padding: 25px; margin: 25px 0 14px }
+dl { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 19px 0 }
+dd { font-size: clamp(1.27rem, 2.2vw, 1.7rem); font-weight: 650; letter-spacing: -.025em }
+section dl > div:first-child dd { color: #bdf48b }
+section dl > div:last-child dd, figure { color: #ffaaa3 }
+figure { align-self: center }
+figure svg { width: 100%; display: block }
+figcaption { margin-top: 10px; text-align: center }
+aside { background: #211c18; border-left: 3px solid var(--gold); padding: 15px 20px; margin-bottom: 25px }
+aside strong, .trial.gap > summary strong { color: var(--gold) }
+aside p { color: #e5d8c9 }
+details { margin-top: 9px }
+summary { cursor: pointer; padding: 14px 16px; border-radius: 12px; font-weight: 600 }
+summary:hover { background: #152333 }
+summary:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px }
+.trial > summary { list-style: none; display: grid; grid-template-columns: 18px 1.3fr 1fr .8fr; gap: 8px; align-items: center }
+.trial > summary::-webkit-details-marker { display: none }
+.trial > summary::before { content: '+'; color: var(--blue); font-size: 1.2rem }
+.trial[open] > summary::before { content: '−' }
+.trial > summary strong { text-align: right }
+.inside { padding: 0 20px 16px }
+.book { display: grid; grid-template-columns: 1fr 5fr; align-items: center; border-top: 1px solid var(--line) }
+.book dl { grid-template-columns: repeat(5, 1fr); margin: 12px 0 }
+.book dd, li { font-size: .91rem; font-weight: 500 }
+.inside > h3, .inside > p { margin-top: 14px }
+ul { list-style: none; padding: 0; margin: 10px 0 }
+li { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; padding: 6px 0; border-bottom: 1px solid var(--line) }
+li :last-child { text-align: right }
+.days summary { padding: 10px 0; color: var(--blue) }
+.rules summary { padding-inline: 0 }
+.rules p { margin: 10px 0 }
+code { overflow-wrap: anywhere }
+footer { margin-top: 20px }
+@media (max-width: 890px) {
+  section { grid-template-columns: 1fr; gap: 18px }
+  figure { width: min(100%, 340px); margin: auto }
+  .book { display: block; padding-top: 12px }
+  .book dl { grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)) }
+}
+@media (max-width: 650px) {
+  header, aside { flex-wrap: wrap; gap: 8px }
+  section, aside { padding: 16px }
+  dl { grid-template-columns: 1fr 1fr }
+  .trial > summary { grid-template-columns: 16px 1fr }
+  .trial > summary :not(:first-child) { grid-column: 2; text-align: left }
+  li { grid-template-columns: 1fr 1fr }
+  li :first-child { grid-column: 1 / -1 }
+  .inside { padding: 0 12px 12px }
+}
