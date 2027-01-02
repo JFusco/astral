@@ -70,7 +70,7 @@ def _screen(cases, records, kind):
                    and r.identity == case.identity}
         result[key] = Coverage(tuple(f'{key} {r}' for r in sorted(reasons)),
                                tuple(sorted(changes)), selected)
-    return result
+    return result, inventory
 
 
 def _combine(cases, verdicts):
@@ -86,29 +86,31 @@ def audit_media(records) -> dict[date, Coverage]:
     slots = pilot.schedule()
     cases = tuple(s.media for s in slots)
     try:
-        verdicts = _screen(cases, records, 'news')
+        verdicts, _ = _screen(cases, records, 'news')
     except (ValueError, TypeError, AttributeError):
         return {s.day: Coverage(('invalid_media_inventory',), (), ()) for s in slots}
     return {s.day: verdicts[s.media.case_id] for s in slots}
 
 
-def _reconstruct(slot, verdicts):
+def _reconstruct(slot, verdicts, inventory):
     coverage = _combine(slot.cases, verdicts)
-    inputs = _combine(slot.market, verdicts)
     events = tuple(f'{symbol} delisted' for symbol, at in fixture.delistings(slot)
                    if at <= slot.market[0].decision)
-    if events or inputs.issues:
+    if events or any(verdicts[case.case_id].issues for case in slot.market):
         return Day(slot, coverage, events, (), baseline.Attempt('Gap', 'Incomplete market inventory'))
 
+    # P10 rechecks the revision chain at the slot cutoff before reading payloads.
+    manifests = (row for case in slot.market for row in inventory[case.case_id])
     replay = replay_slot(run=pilot.RUN, book='intraday', policy=pilot.POLICY, cutoff=slot.cutoff,
                          decision_at=slot.decision, evaluated_at=slot.decision,
-                         registrations=slot.market, manifests=inputs.selected,
+                         registrations=slot.market, manifests=manifests,
                          read=lambda row: fixture.window(slot, row), previous=None)
     current = replay.watchlist
     if type(current) is scan.Wait:
         short = current.reason == 'no_normal_session' and slot.group == 'Calendar'
         state = 'Skipped' if short else 'Gap'
-        return Day(slot, coverage, events, (), baseline.Attempt(state, current.reason))
+        reason = ', '.join(replay.issues)
+        return Day(slot, coverage, events, (), baseline.Attempt(state, reason))
 
     events += tuple(f'{row.instrument} halted' for row in current.rows if row.status.halted)
     if not current.members:
@@ -143,5 +145,5 @@ def audit_market(records) -> Study:
     """Run only the built-in synthetic tape. Context is never an input."""
     fingerprint = pilot.verify()
     slots = pilot.schedule()
-    verdicts = _screen(tuple(c for s in slots for c in s.cases), records, 'market')
-    return Study(fingerprint, tuple(_reconstruct(s, verdicts) for s in slots))
+    verdicts, inventory = _screen(tuple(c for s in slots for c in s.cases), records, 'market')
+    return Study(fingerprint, tuple(_reconstruct(s, verdicts, inventory) for s in slots))

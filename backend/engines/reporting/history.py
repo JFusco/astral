@@ -22,8 +22,14 @@ def _media(coverage):
 def _reason(row):
     if row.events:
         return 'Simulated · ' + ' · '.join(row.events)
+    if any(issue.endswith(' unregistered_inventory') for issue in row.coverage.issues):
+        return 'Unregistered case blocked the market inventory'
     if row.result.reason == 'no_normal_session':
         return 'Simulated short session excluded'
+    if row.result.reason == 'missing_window':
+        return 'Missing market input window'
+    if any(issue.endswith('.expired') for issue in row.coverage.issues):
+        return 'Market permission expired'
     if any('unsupported_rights' in issue for issue in row.coverage.issues):
         return 'Market rights denied'
     if any('coverage_gap' in issue for issue in row.coverage.issues):
@@ -46,7 +52,7 @@ def _details(row, context):
             yield f'Simulated fee ${result.fee}.'
         yield 'Reservation unresolved at the last observation. No exit or return calculated.'
     if row.coverage.issues:
-        names = sorted({issue.split('.')[1] for issue in row.coverage.issues})
+        names = sorted({issue.split()[0].split('.')[1] for issue in row.coverage.issues})
         yield f'Market evidence incomplete for {", ".join(names)}.'
     if row.coverage.corrections:
         yield 'Market revisions retained. Later content cannot change the decision.'
@@ -69,7 +75,7 @@ def _coverage(days, media):
     rows = []
     for year in sorted({day.slot.day.year for day in days}):
         group = [d for d in days if d.slot.day.year == year]
-        gaps = sum(bool(d.coverage.issues) for d in group)
+        gaps = sum(bool(d.coverage.issues) or d.result.reason == 'missing_window' for d in group)
         missing = sum(bool(media[d.slot.day].issues) for d in group)
         rows.append(f'<tr><th scope="row">{year}</th><td>{len(group)}</td>'
                     f'<td>{gaps}</td><td>{missing}</td></tr>')

@@ -33,6 +33,10 @@ def one_date(inventory):
     return tuple(r for r in inventory if r.identity.session == CROSS.isoformat())
 
 
+def report_row(page, target):
+    return page.split(f'<time datetime="{target}">', 1)[1].split('</details>', 1)[0]
+
+
 def test_frozen_dates_include_idle_days_halts_delistings_and_market_gaps(study):
     slots = [r.slot for r in study.days]
     assert len(slots) == len({s.day for s in slots}) == 40
@@ -49,6 +53,10 @@ def test_frozen_dates_include_idle_days_halts_delistings_and_market_gaps(study):
     assert len(delisted) == 2 and all(r.coverage.issues and not r.ranking for r in delisted)
     assert any(r.result.state == 'Idle' and r.ranking and not r.result.reserved for r in study.days)
     assert any(r.result.state == 'Gap' and not r.ranking for r in study.days)
+    page = render(study, history.audit_media(fixture.media()))
+    for target in ('2015-08-12', '2017-02-08', '2024-05-08'):
+        assert 'Market evidence incomplete for SPY.' in report_row(page, target)
+    assert all(text not in page for text in ('SPY inputs', 'SPY outcome', 'unregistered_inventory'))
 
 
 def test_observed_nonfills_require_a_real_comparison_and_no_assumed_settlement(study):
@@ -76,6 +84,23 @@ def test_later_corrections_and_duplicate_delivery_preserve_the_original_decision
     assert actual.watchlist == pick.watchlist and actual.result == pick.result
 
 
+def test_revision_at_the_seal_with_no_input_window_counts_as_one_market_gap(inventory):
+    key = f'{CROSS}.SPY'
+    first, = (m for m in inventory if m.case_id == key and m.part == 'inputs')
+    revision = replace(first, revision=2, replaces=1, available=first.span[1])
+    study = history.audit_market((*inventory, revision))
+    row = day(study, CROSS)
+    assert len(study.days) == 40
+    assert not row.coverage.issues
+    assert row.result.state == 'Gap' and row.result.reason == 'missing_window'
+    assert not row.ranking and not row.result.plan and not row.result.reserved
+    assert not row.result.dispatched
+    assert all(r.result.state == 'Skipped' for r in study.days if r.slot.group == 'Calendar')
+    page = render(study, history.audit_media(fixture.media()))
+    assert 'Missing market input window' in report_row(page, CROSS)
+    assert '<th scope="row">2016</th><td>4</td><td>1</td>' in page
+
+
 def test_late_rights_withdrawal_blocks_all_reads_for_that_date(inventory, monkeypatch):
     rows = one_date(inventory)
     first = rows[0]
@@ -84,6 +109,22 @@ def test_late_rights_withdrawal_blocks_all_reads_for_that_date(inventory, monkey
     row = day(history.audit_market((*rows, denied)), CROSS)
     assert any('unsupported_rights' in reason for reason in row.coverage.issues)
     assert not row.ranking and row.result.state == 'Gap'
+
+
+def test_market_permission_expiring_at_evaluation_blocks_reads_and_explains_the_gap(
+    inventory, monkeypatch,
+):
+    key = f'{CROSS}.SPY'
+    rows = tuple(replace(m, expires=pilot.EVALUATION) if m.case_id == key and m.part == 'inputs'
+                 else m for m in one_date(inventory))
+    monkeypatch.setattr(fixture, 'window', lambda *_: pytest.fail('Read with expired rights'))
+    study = history.audit_market(rows)
+    row = day(study, CROSS)
+    assert len(study.days) == 40
+    assert row.result.state == 'Gap' and not row.ranking
+    assert f'{key} inputs.expired' in row.coverage.issues
+    page = render(study, history.audit_media(fixture.media()))
+    assert 'Market permission expired' in report_row(page, CROSS)
 
 
 @pytest.mark.parametrize('stage,dispatched', [('dispatch', False), ('match', True)])
@@ -181,3 +222,6 @@ def test_an_unregistered_case_at_the_end_of_the_batch_prevents_payload_access(in
     result = history.audit_market((*rows, extra))
     assert len(result.days) == 40 and all(r.result.state == 'Gap' for r in result.days)
     assert any('unregistered_inventory' in s for s in day(result, CROSS).coverage.issues)
+    page = render(result, history.audit_media(fixture.media()))
+    assert 'Unregistered case blocked the market inventory' in report_row(page, CROSS)
+    assert 'unregistered_inventory' not in page
