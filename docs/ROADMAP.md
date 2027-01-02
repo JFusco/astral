@@ -287,7 +287,8 @@ statement, then approved P09 Reporting and P10 market inputs in parallel.
 The owner approved P11 Strategy and P12 Risk for offline replay. P12 uses
 the reviewed P11 interface. The owner then approved P13 for synthetic
 execution replay, P14 for an invented session and P15 for the offline
-coverage audit. Archive access and P16 still require separate decisions.
+coverage audit. The owner approved P16 for offline evaluation and starting
+public source qualification. Archive access remains a separate decision.
 
 Use invented records and controlled business clocks through P14. The only
 performance exceptions in this plan are P09 and P14 measurements on fixed local
@@ -541,6 +542,84 @@ A later archive request must specify sources, permissions, versions,
 cost limits, the actual exchange calendar, point-in-time membership,
 lookbacks and outcome spans. Recheck protected windows before any read.
 No historical payload, model fitting or service integration is part of P15.
+
+### Compare intraday outcomes after costs
+
+Run the [P16 comparison](../backend/engines/learning/evaluation.py)
+from the root. Open the report and expand a trial to inspect drawdown,
+paired daily differences and all five books. The scenarios use invented
+Accounting receipts. They cannot establish historical returns or qualify
+a strategy for paper trading.
+
+```sh
+report=$(mktemp -d)
+.venv/bin/python -m backend.engines.reporting.evaluation > "$report/comparison.html"
+printf '%s\n' "$report/comparison.html"
+.venv/bin/python -m pytest -q tests/test_intraday_evaluation.py
+```
+
+#### Fixed design
+
+[Register](../backend/engines/learning/study.py) before creating any
+outcomes. Check the P15 digest and bind the dates, evaluator, generator
+and thresholds. A digest identifies the version. It cannot establish
+when someone chose a rule. Run P05 across all three symbols from the
+28-day lookback through the next UTC midnight. The empty inventory
+provides no rights or market coverage. Any protected or invalid span
+stops the exercise.
+
+- Keep development and validation separate. Use Tuesday and Wednesday
+  for four weeks starting March 5 in 2019 and 2024 respectively. Purge
+  overlapping outcomes. Require more than 29 days from the last outcome
+  cutoff to the next split’s lookback. Evaluate by January 1, 2026 UTC.
+- Each day and timing has independent, flat $10,000 books. Cash stays
+  out with zero yield and no subscription. The frozen P15 ordering picks
+  the relative volume leader. The challenger prefers the tighter spread.
+  Each control draws one of the same two names using the parity of the
+  first SHA-256 byte of the version, control name and ISO date joined by
+  slashes. No news, rerolls or substitutions.
+- Assume the same eligible pair, verified liquidity and admission.
+  Seal at 12:30:04.999999 New York time and decide at 12:30:06. Each
+  active book buys 0.08 share at $100 at 12:30:08 and attempts to close
+  at 12:50. The stress case delays both fills two seconds and reduces
+  the sale price by $1 per share. One delayed sale lacks confirmation.
+  These receipts isolate scoring. They do not run the entry, risk or
+  exit path or turn a provisional P15 match into a closed trade.
+- Use Accounting’s combined result at the next UTC midnight. Charge
+  two basis points per fill and $1 per trading book every day, even
+  after a rejection, idle decision or nonfill. No other costs apply
+  in the fixture. Keep the dollar drawdown from the running peak of
+  cumulative net changes, starting at zero without compounding.
+
+#### Decision rule
+
+All four trials must clear the same rule. Each needs eight matched days
+and at least four closed positions per trading alternative. An open
+position, unknown cost, missing label or unmatched exposure makes
+the comparison inconclusive. Keep the affected day and withhold the
+paired result. Reject incompatible books and cutoffs.
+
+For each comparator, subtract its daily net from the challenger’s.
+Resample four Tuesday–Wednesday pairs with replacement. Use all 256
+ordered draws. Both the mean and the fifth percentile of resampled
+daily means (13th smallest) must exceed zero against cash and $0.01
+per day against every trading alternative. Drawdown must be no worse
+than the frozen rule’s. These are engineering thresholds. Four blocks
+cannot establish an edge. Inspect how the bill reverses a gross gain
+and how a missed exit blocks validation under stress.
+
+#### Untouched confirmation
+
+Leave confirmation closed. Exclude P15, both existing protected
+windows across all symbols and every previously inspected span.
+For a future separately approved evaluation, freeze 252 consecutive
+eligible sessions before access, with one look and no extensions.
+Register the exact calendar, rights, source versions, rule, full cost
+and loss limits, minimum useful improvement, block length and uncertainty
+test first. Purge overlapping inputs and labels and embargo at least
+the longest lookback, holding and settlement delay. Missing evidence
+cannot earn a replacement date. Record every trial, including failures.
+This report cannot train, promote, submit orders or open confirmation.
 
 ### First combined statement
 
