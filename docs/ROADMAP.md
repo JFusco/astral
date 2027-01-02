@@ -755,6 +755,47 @@ Connected validation still needs an independently bound capture, calendar,
 timing and depth evidence. Keep recovery and the supervised rehearsal with
 orders disabled separate from this comparison and from historical sampling.
 
+### P18 recovery with entries halted
+
+Run this drill from the repository root. It uses the invented P14 market
+and venue, P13 Execution, Strategy, the existing Risk checks and Accounting.
+No broker, worker or operational ledger participates.
+
+```sh
+.venv/bin/python -m backend.engines.execution.recovery_drill
+.venv/bin/python -m pytest -q tests/test_execution_recovery.py
+```
+
+1. A purchase matches 0.06 share before the operator halts entries. Keep
+   the whole claim while the terminal report or fill confirmation is
+   missing. Count the duplicate report once. A newer, contradictory
+   observation blocks an older one even after a restart.
+2. The halt stays on. Strategy proposes an exit and Risk checks it. After
+   a sale of 0.02 share, request cancellation. A further 0.02 share sells
+   before acknowledgment. An empty order list and elapsed time cannot
+   settle the order. Await both fills, fees and fresh matching custody.
+3. Keep the remaining 0.02 share under supervision. Require a new decision,
+   reservation and order ID for the residual. A zero venue balance alone
+   cannot end supervision. After reconciliation, check that the halt still
+   blocks an otherwise eligible entry.
+
+Use [`rehearse(through='exit_cancel')`](../backend/engines/execution/recovery_drill.py)
+to stop at cancellation. Keep its checkpoint separately from the journal.
+`recover(journal, checkpoint)`
+checks the supplied count and digest, replays the fixed named inputs into a
+fresh simulator and compares every recorded result, including refusals.
+It returns a read-only report at the witnessed step. Only a halted prefix
+can recover. To continue the simulation, specify a later step such as
+`through='residual'` or `through='entry_blocked'`. Reject a missing,
+incomplete, altered or inconsistent prefix. Never use replay to resend an
+order or clear a halt.
+
+The checkpoint must come from a trusted, current witness. An older journal
+and its own older witness can still agree. The drill cannot establish
+durable recording, detect a broker write that preceded recording, recover
+a connected writer or authorize a trade. Require a separate orders-disabled
+rehearsal and independent connected evidence before any supervised order.
+
 ### Limits on migration
 
 The existing paper path remains authoritative. Only the browser's accepted
