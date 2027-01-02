@@ -41,7 +41,8 @@ def bodies():
 def controls():
     return dict(mode='alpaca', paper_only=True, configured=True, connected=True,
                 orders_enabled=False, halted=False, server_time=NOW, as_of=NOW,
-                risk_policy=dict(latched=None, automatic_entries=False, local_exit_monitor=False,
+                risk_policy=dict(latched=None, automatic_entries=False, automatic_stops=False,
+                                 local_exit_monitor=False,
                                  quote_max_age_seconds=15, snapshot_max_age_seconds=30))
 
 
@@ -122,31 +123,68 @@ def test_rejects_unpaired_or_inconsistent_reads(pair, change):
     assert not review(reads, reader).agrees
 
 
-@pytest.mark.parametrize('field,value', [
-    ('id','someone-else'), ('cash','0'), ('equity','NaN'), ('buying_power','0'),
-    ('currency','EUR'), ('status','INACTIVE'), ('trading_blocked',True),
-    ('account_blocked',0), ('trade_suspended_by_user',None),
+@pytest.mark.parametrize('field,value,issue', [
+    ('id', 'someone-else', 'mismatch'),
+    ('cash', '0', 'mismatch'),
+    ('buying_power', '0', 'mismatch'),
+    ('currency', 'EUR', 'mismatch'),
+    ('status', 'INACTIVE', 'mismatch'),
+    ('account_blocked', True, 'mismatch'),
+    ('trading_blocked', True, 'mismatch'),
+    ('trade_suspended_by_user', True, 'mismatch'),
+    ('equity', 'NaN', 'unverifiable'),
+    ('account_blocked', 0, 'unverifiable'),
+    ('trade_suspended_by_user', None, 'unverifiable'),
+    ('trading_blocked', ..., 'unverifiable'),
 ])
-def test_account_drift_and_restrictions_stay_private(pair, field, value):
+def test_account_drift_and_malformed_fields_stay_private(pair, field, value, issue):
     reads, reader = pair
-    reader.snapshot['account'][field] = value
+    account = reader.snapshot['account']
+    if value is ...:
+        del account[field]
+    else:
+        account[field] = value
     result = review(reads, reader)
-    assert not result.agrees and result.issues[0].startswith('account.')
-    assert 'someone-else' not in repr(result) and 'private-account' not in repr(result)
+    assert result.issues == (f'account.{issue}',)
+    assert not result.agrees and result.authority == 'none'
+    assert all(private not in repr(result) for private in ('private-account', 'someone-else', '1928.12'))
+
+
+@pytest.mark.parametrize('field,value,match_snapshot,issue', [
+    ('trading_blocked', True, False, 'account.mismatch'),
+    ('trading_blocked', True, True, 'account.restricted_or_unbound'),
+    ('id', 'someone-else', True, 'account.restricted_or_unbound'),
+])
+def test_account_vetoes_are_distinct_from_reader_disagreement(
+        pair, field, value, match_snapshot, issue):
+    reads, reader = pair
+    raw = json.loads(reads[0].body)
+    raw[field] = value
+    reads[0] = replace(reads[0], body=json.dumps(raw).encode())
+    if match_snapshot:
+        reader.snapshot['account'][field] = value
+    result = review(reads, project(reader.snapshot, reader.quotes, reads))
+    assert result.issues == (issue,)
+    assert not result.agrees and result.authority == 'none'
+    assert all(private not in repr(result) for private in ('private-account', 'someone-else', '1928.12'))
 
 
 @pytest.mark.parametrize('field,value', [
     ('mode','simulator'), ('connected',False), ('configured',1), ('paper_only',0),
     ('halted',True), ('orders_enabled','false'), ('as_of',EVENT), ('server_time',EVENT),
     ('risk_policy.latched',{'reason':'stop'}), ('risk_policy.quote_max_age_seconds',60),
+    ('risk_policy.automatic_stops', True), ('risk_policy.automatic_stops', 0),
+    ('risk_policy.automatic_stops', ...),
 ])
 def test_controls_cannot_silently_weaken_server_vetoes(pair, field, value):
     reads, reader = pair
     key, _, subkey = field.partition('.')
-    if subkey:
-        reader.controls[key][subkey] = value
+    target = reader.controls[key] if subkey else reader.controls
+    field = subkey or key
+    if value is ...:
+        del target[field]
     else:
-        reader.controls[key] = value
+        target[field] = value
     result = review(reads, reader)
     assert not result.agrees and result.authority == 'none'
 
@@ -179,6 +217,23 @@ def test_one_wrong_quote_blocks_agreement_and_identifies_symbol(pair, field, val
     assert [(q.symbol,q.issues) for q in result.quotes if q.issues] == [('QQQ',(issue,))]
 
 
+@pytest.mark.parametrize('malformed_receipt', [False, True], ids=['missing-size', 'multiple-gaps'])
+def test_quote_mismatch_and_age_survive_unavailable_fields(pair, malformed_receipt):
+    reads, reader = pair
+    quote = reader.quotes['QQQ']
+    quote['bid'] = '99'
+    del quote['ask_size']
+    if malformed_receipt:
+        quote['received_at'] = NOW[:-1]
+    result = review(reads, reader)
+    assert not result.agrees and result.authority == 'none'
+    assert {q.symbol: (q.age_ns, q.issues) for q in result.quotes} == {
+        'SPY': (999_999_999, ()),
+        'QQQ': (999_999_999, ('bid', 'unverifiable')),
+        'IWM': (999_999_999, ()),
+    }
+
+
 @pytest.mark.parametrize('stamp,valid', [
     ('17:59:44Z',True), ('17:59:43.999999999Z',False), ('17:59:59.000000001Z',False),
     ('17:59:44.1234567891Z',False), ('17:59:44+00:70',False),
@@ -199,15 +254,57 @@ def test_early_close_requires_matching_transitions_and_a_fresh_clock(pair):
     assert not review(reads, reader).agrees
 
 
-def test_independent_binding_missing_symbol_and_changed_quantity_block_agreement(pair):
+@pytest.mark.parametrize('before,boundary,after,opened,next_close', [
+    ('14:29:59', '14:30:00', '14:30:01', True, DAY+'T18:00:00Z'),
+    ('17:59:59', '18:00:00', '18:00:01', False, '2026-11-30T21:00:00Z'),
+], ids=['opening', 'early-close'])
+def test_capture_spanning_a_session_transition_must_be_refreshed(
+        pair, before, boundary, after, opened, next_close):
     reads, reader = pair
-    assert not review(reads, reader, account_id='other').agrees
+    first, transition, cutoff = (f'{DAY}T{stamp}Z' for stamp in (before, boundary, after))
+    reads[:3] = [replace(read, received_at=transition) for read in reads[:3]]
+    clock = dict(timestamp=transition, is_open=opened, next_open='2026-11-30T14:30:00Z',
+                 next_close=next_close)
+    reads[2] = replace(reads[2], body=json.dumps(clock).encode())
+    stocks = json.loads(reads[3].body)
+    for symbol, quote in reader.quotes.items():
+        stocks['quotes'][symbol]['t'] = quote['at'] = quote['received_at'] = cutoff
+    reads[3] = replace(reads[3], received_at=cutoff, body=json.dumps(stocks).encode())
+    reader = project({**reader.snapshot, 'clock': clock, 'at': cutoff}, reader.quotes, reads)
+    reader.controls.update(server_time=cutoff, as_of=cutoff)
+
+    result = review(reads, reader, cutoff=cutoff)
+    assert result.agrees and result.authority == 'none'
+    reads[0] = replace(reads[0], received_at=first)
+    result = review(reads, reader, cutoff=cutoff)
+    assert result.issues == ('clock.transition',)
+    assert not result.agrees and result.authority == 'none'
+
+
+@pytest.mark.parametrize('field,value', [('qty', '1'), ('side', 'short')])
+def test_independent_binding_missing_symbol_and_changed_position_block_agreement(pair, field, value):
+    reads, reader = pair
+    assert review(reads, reader, account_id='other').issues == ('account.restricted_or_unbound',)
     assert not review(reads, reader, feed='iex').agrees
-    reader.snapshot['positions'][0]['qty'] = '1'
+    reader.snapshot['positions'][0][field] = value
     del reader.quotes['IWM']
     result = review(reads, reader)
-    assert 'positions.mismatch' in result.issues
-    assert [(q.symbol, q.issues) for q in result.quotes if q.issues] == [('IWM', ('unverifiable',))]
+    assert result.issues == ('positions.mismatch',)
+    assert not result.agrees and result.authority == 'none'
+    assert 'private-account' not in repr(result) and '1928.12' not in repr(result)
+    assert [(q.symbol, q.age_ns, q.issues) for q in result.quotes if q.issues] == [
+        ('IWM', None, ('unverifiable',))]
+
+
+def test_matching_positions_with_inconsistent_side_cannot_agree(pair):
+    reads, reader = pair
+    positions = reader.snapshot['positions']
+    positions[0]['side'] = 'short'
+    reads[1] = replace(reads[1], body=json.dumps(positions).encode())
+    result = review(reads, project(reader.snapshot, reader.quotes, reads))
+    assert result.issues == ('positions.inconsistent',)
+    assert not result.agrees and result.authority == 'none'
+    assert 'private-account' not in repr(result) and '1928.12' not in repr(result)
 
 
 def test_untrusted_json_with_duplicate_account_fields_remains_ambiguous(pair):

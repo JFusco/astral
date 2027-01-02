@@ -88,13 +88,21 @@ def _amount(value):
     return Decimal(value)
 
 
-def _account(row, binding):
-    if (not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', binding) or row['id'] != binding
-            or row['status'] != 'ACTIVE' or row['currency'] != 'USD'
-            or any(row[key] is not False for key in (
-                'account_blocked', 'trading_blocked', 'trade_suspended_by_user'))):
-        raise ValueError('Account identity or restrictions')
-    return tuple(_amount(row[key]) for key in ('cash', 'equity', 'buying_power'))
+def _account(row):
+    identity = tuple(row[key] for key in ('id', 'status', 'currency'))
+    restrictions = tuple(row[key] for key in (
+        'account_blocked', 'trading_blocked', 'trade_suspended_by_user'))
+    if (any(type(value) is not str or not value.strip() for value in identity)
+            or any(type(flag) is not bool for flag in restrictions)):
+        raise ValueError('Invalid account fields')
+    amounts = tuple(_amount(row[key]) for key in ('cash', 'equity', 'buying_power'))
+    return identity, restrictions, amounts
+
+
+def _account_allowed(account, binding):
+    identity, restrictions, _ = account
+    return (type(binding) is str and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', binding) is not None
+            and identity == (binding, 'ACTIVE', 'USD') and not any(restrictions))
 
 
 def _positions(rows):
@@ -105,12 +113,17 @@ def _positions(rows):
         symbol = row['symbol']
         if not re.fullmatch(r'[A-Z0-9][A-Z0-9./-]{0,31}', symbol) or symbol in result:
             raise ValueError('Ambiguous position')
-        qty, market = _amount(row['qty']), _amount(row['market_value'])
-        if (qty == 0 or row['side'] != ('long' if qty > 0 else 'short')
-                or (market != 0 and (qty < 0) != (market < 0))):
-            raise ValueError('Invalid position')
-        result[symbol] = qty, market
+        side = row['side']
+        if type(side) is not str or side not in ('long', 'short'):
+            raise ValueError('Invalid position side')
+        result[symbol] = side, _amount(row['qty']), _amount(row['market_value'])
     return result
+
+
+def _positions_consistent(positions):
+    return all(qty != 0 and side == ('long' if qty > 0 else 'short')
+               and (market == 0 or (qty < 0) == (market < 0))
+               for side, qty, market in positions.values())
 
 
 def _controls(state):
@@ -119,7 +132,7 @@ def _controls(state):
             and state['configured'] is True and state['connected'] is True
             and state['orders_enabled'] is False and state['halted'] is False
             and policy['latched'] is None and policy['automatic_entries'] is False
-            and policy['local_exit_monitor'] is False
+            and policy['automatic_stops'] is False and policy['local_exit_monitor'] is False
             and policy['quote_max_age_seconds'] == 15 and policy['snapshot_max_age_seconds'] == 30)
 
 
@@ -141,18 +154,23 @@ def compare(reads: tuple[Read, ...], reader: Projection, *, account_id: str,
         return Comparison(('capture.unverifiable',))
 
     for field, raw, project in (
-        ('account', account, lambda row: _account(row, account_id)),
+        ('account', account, _account),
         ('positions', positions, _positions),
         ('clock', clock, lambda row: (instant(row['timestamp']), instant(row['next_open']),
                                       instant(row['next_close']), row['is_open'])),
     ):
         try:
-            if project(raw) != project(snapshot[field]):
+            observed = project(raw)
+            if observed != project(snapshot[field]):
                 issues.append(field + '.mismatch')
+            elif field == 'account' and not _account_allowed(observed, account_id):
+                issues.append('account.restricted_or_unbound')
+            elif field == 'positions' and not _positions_consistent(observed):
+                issues.append('positions.inconsistent')
             if field == 'clock':
                 if type(snapshot[field]['is_open']) is not bool:
                     raise ValueError('Unknown session')
-                reason = check_clock(clock, calendar, third, now)
+                reason = check_clock(clock, calendar, third, now, first_received=first)
                 if reason:
                     issues.append(reason)
         except _INVALID:

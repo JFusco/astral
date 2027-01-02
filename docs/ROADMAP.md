@@ -729,10 +729,13 @@ nor a matching projection proves those facts.
 
 - Check the expected active USD paper account, restrictions, cash, equity,
   buying power and unique positions by symbol, side, quantity and value.
+  Report reader disagreement, matching account restrictions or binding failures,
+  and unavailable evidence separately.
   Age the snapshot from the first receipt. Allow at most 30 seconds.
 - Supply today's New York session and the next trading session from an
   independent exchange calendar. Check regular hours, early closes, closed
-  days and the next opening and closing times. Refresh across a transition.
+  days and the next opening and closing times. Refresh if the first receipt
+  or clock timestamp precedes a transition reached by the cutoff.
 - [Research](../backend/engines/research/quote_parity.py) compares SPY,
   QQQ and IWM. Check source, bid, ask, sizes and timestamps through
   nanoseconds. Allow at most 15 seconds from quote time to cutoff.
@@ -741,10 +744,12 @@ nor a matching projection proves those facts.
   agreement. Only an explicit shares declaration for SIP on or after
   [Alpaca’s November 3, 2025 change](https://docs.alpaca.markets/us/v1.1/changelog/marketdata-bid-and-ask-size-display-change)
   can match this convention. Never infer lot size, liquidity or a fill.
-- Inspect the reasons and per-symbol ages. Missing evidence, a different
-  read, unsafe server flags or a mismatch blocks agreement. The comparison
-  expects default age limits, a connected paper state, orders off and no
-  halt or risk latch. It cannot clear a veto or authorize an action.
+- Inspect the reasons and per-symbol ages. Missing quote fields can appear
+  alongside observed differences and a known quote age. Missing evidence,
+  a different read, unsafe server flags or a mismatch blocks agreement.
+  The comparison expects default age limits, a connected paper state, orders
+  and automatic stops off, and no halt or risk latch. It cannot clear a veto
+  or authorize an action.
 
 Connected validation still needs an independently bound capture, calendar,
 timing and depth evidence. Keep recovery and the supervised rehearsal with

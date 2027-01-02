@@ -1,4 +1,5 @@
 """Independent market projection for a supplied paper read. No provider access."""
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
@@ -13,6 +14,7 @@ _STAMP = re.compile(
     r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)',
     re.ASCII,
 )
+_INVALID_QUOTE = (KeyError, TypeError, ValueError, ArithmeticError, OSError)
 
 
 def instant(value: str) -> int:
@@ -44,7 +46,8 @@ def _session(day, close):
                  for t in ('09:30', close))
 
 
-def check_clock(clock: dict, calendar: Calendar, received: int, cutoff: int) -> str:
+def check_clock(clock: dict, calendar: Calendar, received: int, cutoff: int, *,
+                first_received: int | None = None) -> str:
     """Check both clock transitions and refuse a read that crosses a session boundary."""
     at = instant(clock['timestamp'])
     if not cutoff - 30 * SECOND <= at <= received <= cutoff:
@@ -57,7 +60,8 @@ def check_clock(clock: dict, calendar: Calendar, received: int, cutoff: int) -> 
     opened = False
     if calendar.close != 'closed':
         start, end = _session(calendar.day, calendar.close)
-        if at < start <= cutoff or at < end <= cutoff:
+        read_start = at if first_received is None else min(at, first_received)
+        if read_start < start <= cutoff or read_start < end <= cutoff:
             return 'clock.transition'
         opened = start <= at < end
         if at < start:
@@ -91,28 +95,53 @@ def _reported(value):
 
 
 def _quote(symbol, raw, projected, feed, received, server, cutoff):
+    if not isinstance(projected, Mapping):
+        raise ValueError('Missing quote projection')
     at = instant(raw['t'])
     age = cutoff - at
     issues = []
-    if not at <= received <= instant(projected['received_at']) <= server <= cutoff or age > 15 * SECOND:
+    unverifiable = False
+
+    def parse(row, key, convert):
+        nonlocal unverifiable
+        try:
+            return convert(row[key])
+        except _INVALID_QUOTE:
+            unverifiable = True
+            return None
+
+    projected_receipt = parse(projected, 'received_at', instant)
+    if (not at <= received <= server <= cutoff or age > 15 * SECOND
+            or (projected_receipt is not None and not received <= projected_receipt <= server)):
         issues.append('age')
-    if instant(projected['at']) != at:
+    projected_at = parse(projected, 'at', instant)
+    if projected_at is not None and projected_at != at:
         issues.append('timestamp')
-    if projected['source'] != 'alpaca-' + feed:
+    source = projected.get('source')
+    if type(source) is not str:
+        unverifiable = True
+    elif source != 'alpaca-' + feed:
         issues.append('feed')
-    if _number(raw['bp']) > _number(raw['ap']):
+    bid, ask = parse(raw, 'bp', _number), parse(raw, 'ap', _number)
+    if bid is not None and ask is not None and bid > ask:
         issues.append('crossed')
-    for key, field in (('bp', 'bid'), ('ap', 'ask'), ('bs', 'bid_size'), ('as', 'ask_size')):
-        expected = _number(raw[key])
-        if key in ('bs', 'as') and expected != int(expected):
+    for field, expected in (('bid', bid), ('ask', ask),
+                            ('bid_size', parse(raw, 'bs', _number)),
+                            ('ask_size', parse(raw, 'as', _number))):
+        reported = parse(projected, field, _reported)
+        if expected is None:
+            continue
+        if field.endswith('_size') and expected != int(expected):
             issues.append(field + '_fractional')
-        if _reported(projected[field]) != expected:
+        if reported is not None and reported != expected:
             issues.append(field)
 
     # Alpaca's CTA/UTP display change is effective Nov 3, 2025. It does not
     # resolve IEX, older observations or a reader that never attests units.
     if feed != 'sip' or _day(at) < date(2025, 11, 3) or projected.get('size_unit') != 'shares':
         issues.append('depth_unverified')
+    if unverifiable:
+        issues.append('unverifiable')
     return QuoteCheck(symbol, age, tuple(issues))
 
 
@@ -122,6 +151,6 @@ def check_quotes(raw, projected, *, feed, received, server, cutoff) -> tuple[Quo
         try:
             checks.append(_quote(symbol, raw['quotes'][symbol], projected[symbol],
                                  feed, received, server, cutoff))
-        except (KeyError, TypeError, ValueError, ArithmeticError, OSError):
+        except _INVALID_QUOTE:
             checks.append(QuoteCheck(symbol, None, ('unverifiable',)))
     return tuple(checks)
