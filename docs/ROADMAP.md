@@ -796,6 +796,48 @@ durable recording, detect a broker write that preceded recording, recover
 a connected writer or authorize a trade. Require a separate orders-disabled
 rehearsal and independent connected evidence before any supervised order.
 
+### P19 rehearse a supervised stop with orders disabled
+
+Run the [operator rehearsal](../backend/engines/reporting/rehearsal.py)
+from the repository root. It advances the fixed P18 simulation one checkpoint
+at a time. It cannot read an account, change controls or send an order.
+
+```sh
+.venv/bin/python -m backend.engines.reporting.rehearsal
+.venv/bin/python -m pytest -q tests/test_supervised_rehearsal.py
+```
+
+Read the balances at each pause. Type the word in brackets to simulate the
+next action. To stop, type `stop`, press Enter or interrupt the prompt.
+Any other answer or closed input also stops the exercise. Keep the last
+exposure under supervision. Stopping the command never cancels an order or
+settles a position. A new run starts from the invented opening balance.
+
+| Word | What to check before continuing |
+| --- | --- |
+| `start` | The simulated buy settles. New entries stay halted. |
+| `exit` | The venue holds 0.04 share. Accounting still shows 0.06. |
+| `cancel` | The request leaves 0.04 working and 0.06 reserved. |
+| `wait` | A second sale leaves 0.02 at the venue. Keep the reservation and avoid a retry. |
+| `reconcile` | The cancellation, receipts and custody agree. Supervise the remaining 0.02 share. |
+| `review` | Strategy and Risk check a fresh exit. Venue holdings reach zero before Accounting receives the fill. |
+| `confirm` | Cash and fees agree. The final reservation still needs a fresh custody check. |
+| `verify` | Both books show zero shares. No movements, orders or reservations remain outstanding. The next entry fails. |
+
+The independent check figures assume 10,000 USD, one purchase of 0.06 SPY
+at 99.99 and three sales of 0.02 at 104.40. At two basis points per fill,
+trading fees total 0.00245268 USD. Both books must show 10000.26214732 USD
+before operating expenses. A signed pending amount explains the difference
+between venue and posted balances until the receipt arrives.
+
+Exit code 1 means the operator stopped. Code 2 signals an unknown state
+during replay. Retain supervision and investigate before continuing.
+Code 0 on a completed exercise covers the synthetic procedure only.
+P17 still lacks connected evidence and verified share units. Keep
+[account qualification](ACCOUNTING-ROLLOUT.md#complete-g3-v2-before-requesting-g4),
+the 24-hour orders-off observation, [acceptance checks](READINESS-GATES.md#remaining-acceptance-sequence)
+and separate owner approval ahead of any paper order.
+
 ### Limits on migration
 
 The existing paper path remains authoritative. Only the browser's accepted
