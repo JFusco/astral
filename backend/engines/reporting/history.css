@@ -1,0 +1,94 @@
+/* Local, script-free report using the ASTRAL statement palette. */
+:root {
+  color-scheme: dark;
+  background: #070b11;
+  color: #e8eff3;
+  font: 16px/1.45 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  --muted: #abc0cf;
+  --line: #293d4b;
+  --panel: #0c141f;
+  --blue: #63e0dc;
+}
+* { box-sizing: border-box }
+body, h1, h2, p, dl, dd { margin: 0 }
+main { max-width: 1220px; margin: auto; padding: 0 clamp(16px, 4vw, 52px) 30px }
+header, header div, .sources summary { display: flex; align-items: center; gap: 10px }
+header { justify-content: space-between; padding: 21px 0; border-bottom: 1px solid var(--line) }
+header div { font-weight: 750; letter-spacing: .16em }
+header span, .sources summary { color: var(--blue); font-size: .9rem }
+svg { color: #bdf48b }
+h1 { margin-top: 28px; font-size: clamp(2rem, 4vw, 2.65rem); letter-spacing: -.045em }
+h2 { font-size: 1.28rem; letter-spacing: -.02em }
+p, footer, .labels, .group, .reason, .media { color: var(--muted) }
+p, footer { font-size: .94rem; text-wrap: pretty }
+section { margin-top: 25px; padding: 22px 24px; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 16px }
+section p { margin-top: 5px }
+.band { display: flex; gap: 4px; margin: 22px 0 16px }
+i { flex: 1; height: 22px; background: var(--tone); border-radius: 3px }
+.match { --tone: #bdf48b }
+.limit { --tone: #70dbed }
+.depth { --tone: #fed482 }
+.unknown { --tone: #f7a581 }
+.idle { --tone: #b0bdcf }
+.skip { --tone: #c8bafa }
+.gap { --tone: #fb979d }
+dl { display: grid; grid-template-columns: repeat(7, 1fr); gap: 13px; margin-bottom: 15px }
+dt { color: var(--tone); font-size: .88rem }
+dd { font-size: 1.65rem; font-weight: 650 }
+summary { cursor: pointer; list-style: none; touch-action: manipulation }
+summary::-webkit-details-marker { display: none }
+summary::after { content: '+'; color: var(--blue); font-size: 1.18rem; margin-left: auto }
+details[open] > summary::after { content: '−' }
+summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px }
+summary:hover, details[open] { background: #101f2d }
+.sources { margin: 6px 0 19px; border-bottom: 1px solid var(--line) }
+.sources summary { min-height: 48px; padding: 4px 10px }
+details p { padding: 0 12px 16px; max-width: 84ch; overflow-wrap: anywhere }
+table { width: 100%; font-size: .88rem; border-collapse: collapse }
+th, td { text-align: right; padding: 7px 10px; border-top: 1px solid var(--line) }
+th:first-child { text-align: left }
+.labels, .case summary {
+  display: grid;
+  grid-template-columns: 8rem 5rem 3rem 8rem minmax(0, 1fr) 7.1rem 1.1rem;
+  gap: 12px;
+  align-items: center;
+  padding: 12px 10px;
+  font-size: .91rem;
+}
+.labels { font-size: .8rem; padding-bottom: 9px }
+.case { border-top: 1px solid var(--line) }
+.badge { color: var(--tone); font-weight: 600 }
+.badge::before { content: ''; display: inline-block; width: 7px; height: 7px;
+  background: currentColor; margin: 0 7px 2px 0; border-radius: 50% }
+.reason { overflow-wrap: anywhere }
+footer { border-top: 1px solid var(--line); padding-top: 18px }
+@media (max-width: 980px) {
+  dl { grid-template-columns: repeat(4, 1fr) }
+  .labels { display: none }
+  .case summary { grid-template-columns: 7rem 1fr 4rem 1.25rem; gap: 4px 8px }
+  .case summary::after { grid-column: 4; grid-row: 1 }
+  .badge { grid-column: 2; grid-row: 1 }
+  .pick { grid-column: 3; grid-row: 1 }
+  .group { grid-column: 1; grid-row: 2 }
+  .reason { grid-column: 2 / -1; grid-row: 2 }
+  .media { grid-column: 2 / -1; grid-row: 3; font-size: .85rem }
+  .media::before { content: 'Media · ' }
+  h2 { margin-bottom: 8px }
+}
+@media (max-width: 590px) {
+  header { flex-wrap: wrap }
+  section { padding: 16px }
+  .band { gap: 2px }
+  dl { grid-template-columns: repeat(2, 1fr); gap: 7px 10px }
+  dl div { display: flex; align-items: center; justify-content: space-between; gap: 4px }
+  dd { font-size: 1.12rem }
+  .case summary { grid-template-columns: minmax(7rem, 1fr) 1fr 1.25rem; padding: 12px 2px }
+  .case summary::after { grid-column: 3 }
+  .pick { grid-column: 2; grid-row: 2 }
+  .reason { grid-column: 1 / -1; grid-row: 3 }
+  .media { grid-column: 1 / -1; grid-row: 4 }
+  th, td { padding: 7px 4px }
+}
+@media (max-width: 380px) { dl { grid-template-columns: 1fr } }
