@@ -712,6 +712,44 @@ The measurement excludes browser launch, provider delay, order execution
 and physical screen refresh. It cannot establish live feed latency or
 capacity under market load.
 
+### P17 paper reader comparison
+
+Run `.venv/bin/python -m pytest -q tests/test_read_parity.py` to check the
+[paper reader](../backend/broker.py) with invented HTTP responses. The
+[Health comparison](../backend/engines/health/read_parity.py) has no network,
+storage or order path. It cannot certify connected reads. Obtain approval
+before capturing a real observation.
+
+Supply the four ordered GET responses from one read (account, positions,
+clock, stock quotes), their receipt times, and the reader's matching capture
+ID, ordered body digests, snapshot, quotes and server controls. Compare the
+same bytes. A second fetch could change prices. The caller must establish
+origin, account binding and capture timing independently. Neither a digest
+nor a matching projection proves those facts.
+
+- Check the expected active USD paper account, restrictions, cash, equity,
+  buying power and unique positions by symbol, side, quantity and value.
+  Age the snapshot from the first receipt. Allow at most 30 seconds.
+- Supply today's New York session and the next trading session from an
+  independent exchange calendar. Check regular hours, early closes, closed
+  days and the next opening and closing times. Refresh across a transition.
+- [Research](../backend/engines/research/quote_parity.py) compares SPY,
+  QQQ and IWM. Check source, bid, ask, sizes and timestamps through
+  nanoseconds. Allow at most 15 seconds from quote time to cutoff.
+  The reader's stamp records processing. Supply receipt time separately.
+- The reader leaves stock units unverified. Equal sizes still block full
+  agreement. Only an explicit shares declaration for SIP on or after
+  [Alpaca’s November 3, 2025 change](https://docs.alpaca.markets/us/v1.1/changelog/marketdata-bid-and-ask-size-display-change)
+  can match this convention. Never infer lot size, liquidity or a fill.
+- Inspect the reasons and per-symbol ages. Missing evidence, a different
+  read, unsafe server flags or a mismatch blocks agreement. The comparison
+  expects default age limits, a connected paper state, orders off and no
+  halt or risk latch. It cannot clear a veto or authorize an action.
+
+Connected validation still needs an independently bound capture, calendar,
+timing and depth evidence. Keep recovery and the supervised rehearsal with
+orders disabled separate from this comparison and from historical sampling.
+
 ### Limits on migration
 
 The existing paper path remains authoritative. Only the browser's accepted
