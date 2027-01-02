@@ -58,7 +58,7 @@ def _sell(session, symbol, delay):
 def scope_for(session: Session, delay: int, arm: str) -> StatementScope:
     day = session.day
     symbol = pick(arm, day)
-    run = f'{VERSION}/{session.split}/{delay}'
+    run = f'{VERSION}/{session.split}/{delay}/{day.isoformat()}/{arm}'
     book = trades.Scope(run, day.isoformat(), arm, symbol, POLICY.venue, 'fixture',
                         POLICY.feed, D('0.01'), D('0.01'))
     usage = Scope(160 + delay, ARMS.index(arm) + 1, day.toordinal())

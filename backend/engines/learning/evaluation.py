@@ -20,6 +20,7 @@ class Result:
     net: D | None
     drawdown: D | None
     closed: int
+    cumulative_net: tuple[D, ...]
 
 
 @dataclass(frozen=True)
@@ -98,16 +99,18 @@ def _score(arm, rows):
     bills = [row.statement.operating_cost_usd for row in rows]
     spend = None if None in bills else sum(bills, D(0))
     if not all(map(_complete, rows)):
-        return Result(arm, rows, None, None, spend, None, None, closed)
+        return Result(arm, rows, None, None, spend, None, None, closed, ())
     gross = fees = total = high = loss = D(0)
+    cumulative_net = [total]
     for row in rows:
         report = row.statement
         gross += report.trading.realized_usd
         fees += report.trading.fees.standalone_usd
         total += report.combined_usd
+        cumulative_net.append(total)
         high = max(high, total)
         loss = max(loss, high - total)
-    return Result(arm, rows, gross, fees, spend, total, loss, closed)
+    return Result(arm, rows, gross, fees, spend, total, loss, closed, tuple(cumulative_net))
 
 
 def _compare(candidate, other):

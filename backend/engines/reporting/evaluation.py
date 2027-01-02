@@ -18,13 +18,12 @@ def _card(label, value, digits=2):
 
 
 def _path(book):
-    if book.net is None:
+    totals = book.cumulative_net
+    if not totals:
         return ''
-    totals = [0]
-    for row in book.days:
-        totals.append(totals[-1] + row.statement.combined_usd)
-    span = max(totals) - min(totals) or 1
-    points = ' '.join(f'{i * 45},{5 + 92 * (max(totals) - total) / span:.2f}'
+    peak = max(totals)
+    span = peak - min(totals) or 1
+    points = ' '.join(f'{i * 45},{5 + 92 * (peak - total) / span:.2f}'
                       for i, total in enumerate(totals))
     return f"""<figure><svg aria-hidden="true" viewBox="-3 0 366 104">
 <path d="M0 5H360M0 51H360M0 97H360" stroke="var(--line)" fill="none"/>
